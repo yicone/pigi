@@ -240,4 +240,55 @@ final class DatabaseMigrationTests: XCTestCase {
         XCTAssertEqual(try store.query("SELECT * FROM sqlite_master").count, 0)
         XCTAssertEqual(try snapshot(store), before)
     }
+
+    /// The abandoned 89e32e4 candidate keyed `agent_drafts` by (account, draft_id).
+    /// It was never released — opening it must fail closed with zero writes.
+    func testAbandonedDraftShapeIsRejectedUntouched() throws {
+        let store = try makeOldDatabase()
+        try store.run("""
+            CREATE TABLE agent_drafts(account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL,
+            thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, draft_id))
+            """)
+        try store.run("INSERT INTO agent_drafts VALUES('g@example.test','d1','m1','t1',1)")
+        try store.run("PRAGMA user_version=1")
+        let before = try snapshot(store)
+        XCTAssertThrowsError(try LocalEngine.prepareDatabase(store)) {
+            XCTAssertTrue($0 is SQLError)
+        }
+        // Nothing was written: no schema replay, no index, no state table, version untouched.
+        XCTAssertEqual(try snapshot(store), before)
+        XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_draft_state'").count, 0)
+        XCTAssertEqual(try store.query("SELECT * FROM agent_drafts").count, 1)
+        // AccountConfiguration.open() refuses identically and writes nothing either.
+        XCTAssertThrowsError(try AccountConfiguration(path: path).emails(kind: "gmail")) {
+            XCTAssertTrue($0 is SQLError)
+        }
+        XCTAssertEqual(try snapshot(store), before)
+        // And it never silently converts or repairs the table on a retry.
+        XCTAssertThrowsError(try LocalEngine.prepareDatabase(store))
+        XCTAssertEqual(try snapshot(store), before)
+    }
+
+    /// The 9ef9614 release shape (PK(account, message_id), no state table) opens
+    /// normally: the state table arrives via the plain idempotent schema replay.
+    func testReleasedDraftShapeWithoutStateTableOpens() throws {
+        let store = try Store(path: path)
+        for statement in LocalEngine.schema where statement != LocalEngine.agentDraftStateTable {
+            try store.run(statement)
+        }
+        try store.run("INSERT INTO agent_drafts VALUES('g@example.test','d1','m1','t1',1)")
+        try store.run("PRAGMA user_version=1")
+        try LocalEngine.prepareDatabase(store)
+        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_draft_state'").count, 1)
+        // Marker rows are preserved verbatim.
+        let rows = try store.query("SELECT * FROM agent_drafts")
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0]["draft_id"]?.text, "d1")
+        XCTAssertEqual(rows[0]["message_id"]?.text, "m1")
+        // Re-opening is idempotent.
+        let after = try snapshot(store)
+        try LocalEngine.prepareDatabase(store)
+        XCTAssertEqual(try snapshot(store), after)
+    }
 }

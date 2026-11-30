@@ -159,8 +159,13 @@ extension LocalEngine {
         let threadValue = ((reply["message"] as? [String: Any])?["threadId"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let resultThreadID = threadValue?.isEmpty == false ? threadValue : nil
-        try db().run("INSERT OR REPLACE INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
-                     [.text(account), .text(draftID), .text(messageID), .opt(resultThreadID), .int(now())])
+        // Marker and reconcile state commit together: a fresh draft is already
+        // checked, so the next sync owes it no GET.
+        try db().transaction {
+            try db().run("INSERT OR REPLACE INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
+                         [.text(account), .text(draftID), .text(messageID), .opt(resultThreadID), .int(now())])
+            try setDraftState(account: account, draft: draftID, pending: 0, gone: 0)
+        }
         return GmailDraftResult(draftID: draftID, messageID: messageID, threadID: resultThreadID)
     }
 
@@ -172,35 +177,97 @@ extension LocalEngine {
                         [.text(account), .text(messageID)]).isEmpty
     }
 
-    /// Re-reads each known remote draft id and records any new message id Gmail
+    /// True while the account has drafts that still owe a reconcile pass. A
+    /// marker without a state row counts as pending and never checked.
+    func hasPendingAgentDrafts(account: String) throws -> Bool {
+        try !db().query("""
+            SELECT 1 FROM (SELECT DISTINCT draft_id FROM agent_drafts WHERE account=?) AS d
+            LEFT JOIN agent_draft_state s ON s.account=? AND s.draft_id=d.draft_id
+            WHERE COALESCE(s.pending,1)=1 LIMIT 1
+            """, [.text(account), .text(account)]).isEmpty
+    }
+
+    /// Re-queues every known draft id of the account for reconcile, including
+    /// gone ones: a remotely 404 draft is re-checked on later draft activity and
+    /// sorts after live drafts so it cannot starve them. Callable inside an open
+    /// store transaction; `gone` and `last_checked` are preserved.
+    func markAgentDraftsPending(account: String) throws {
+        // WHERE true keeps SQLite from parsing ON CONFLICT as a join's ON.
+        try db().run("""
+            INSERT INTO agent_draft_state(account,draft_id,pending)
+            SELECT ?, draft_id, 1 FROM (SELECT DISTINCT draft_id FROM agent_drafts WHERE account=?)
+            WHERE true ON CONFLICT(account,draft_id) DO UPDATE SET pending=1
+            """, [.text(account), .text(account)])
+    }
+
+    /// Upserts one draft's reconcile state. `gone=nil` leaves the flag alone,
+    /// which is what a transient failure wants (rotate to the back, stay pending).
+    private func setDraftState(account: String, draft draftID: String, pending: Int, gone: Int?) throws {
+        if let gone {
+            try db().run("""
+                INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked) VALUES(?,?,?,?,?)
+                ON CONFLICT(account,draft_id) DO UPDATE SET pending=excluded.pending,gone=excluded.gone,last_checked=excluded.last_checked
+                """, [.text(account), .text(draftID), .int(pending), .int(gone), .int(now())])
+        } else {
+            try db().run("""
+                INSERT INTO agent_draft_state(account,draft_id,pending,last_checked) VALUES(?,?,?,?)
+                ON CONFLICT(account,draft_id) DO UPDATE SET pending=excluded.pending,last_checked=excluded.last_checked
+                """, [.text(account), .text(draftID), .int(pending), .int(now())])
+        }
+    }
+
+    /// Re-reads pending remote draft ids and records any new message id Gmail
     /// assigned after an edit, so `isAgentDraft` stays true for old and new ids.
-    /// GETs only — a 404 means the draft was sent or deleted remotely and its
-    /// rows are left untouched; other failures are rethrown (the sync caller
-    /// swallows them so reconcile can never fail a sync).
-    func reconcileAgentDrafts(_ gm: GmailSession, account: String) async throws {
-        let drafts = try db().query("""
-            SELECT draft_id, MAX(created_at) AS recent FROM agent_drafts
-            WHERE account=? GROUP BY draft_id ORDER BY recent DESC LIMIT 100
-            """, [.text(account)]).compactMap { $0["draft_id"]?.text }
-        for draftID in drafts {
+    /// GETs only — a 404 marks the draft gone without deleting marker rows.
+    /// Drafts over `limit` stay pending and are picked up by later passes
+    /// (last-checked ordering rotates the queue), so none starve. The first
+    /// non-auth failure is rethrown after the pass; `GmailRevoked` aborts it.
+    func reconcileAgentDrafts(_ gm: GmailSession, account: String, limit: Int = 100) async throws {
+        let queue = try db().query("""
+            SELECT d.draft_id AS draft_id FROM (SELECT DISTINCT draft_id FROM agent_drafts WHERE account=?) AS d
+            LEFT JOIN agent_draft_state s ON s.account=? AND s.draft_id=d.draft_id
+            WHERE COALESCE(s.pending,1)=1
+            ORDER BY COALESCE(s.gone,0) ASC, s.last_checked ASC, d.draft_id ASC
+            LIMIT ?
+            """, [.text(account), .text(account), .int(limit)]).compactMap { $0["draft_id"]?.text }
+        var firstError: Error?
+        for draftID in queue {
             let reply: [String: Any]
             do {
                 reply = try await gm.json("drafts/\(draftID)", query: [("format", "minimal")])
-            } catch let error as GmailFailure where error.status == 404 { continue }
+            } catch let error as GmailFailure where error.status == 404 {
+                try setDraftState(account: account, draft: draftID, pending: 0, gone: 1)
+                continue
+            } catch {
+                if error is GmailRevoked { throw error }
+                if firstError == nil { firstError = error }
+                try setDraftState(account: account, draft: draftID, pending: 1, gone: nil)
+                continue
+            }
             guard let messageID = ((reply["message"] as? [String: Any])?["id"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !messageID.isEmpty else { continue }
-            let known = try db().query("SELECT 1 FROM agent_drafts WHERE account=? AND message_id=?",
-                                       [.text(account), .text(messageID)])
-            if !known.isEmpty { continue }
-            let threadValue = ((reply["message"] as? [String: Any])?["threadId"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let threadID = threadValue?.isEmpty == false ? threadValue : nil
-            let priorThread = try db().query("""
-                SELECT thread_id FROM agent_drafts WHERE account=? AND draft_id=? AND thread_id IS NOT NULL LIMIT 1
-                """, [.text(account), .text(draftID)]).first?["thread_id"]?.text
-            try db().run("INSERT OR REPLACE INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
-                         [.text(account), .text(draftID), .text(messageID), .opt(threadID ?? priorThread), .int(now())])
+                .trimmingCharacters(in: .whitespacesAndNewlines), !messageID.isEmpty else {
+                // A 200 without a usable message id is a failure: stay pending.
+                if firstError == nil { firstError = SQLError(message: "Gmail 草稿响应缺少 id") }
+                try setDraftState(account: account, draft: draftID, pending: 1, gone: nil)
+                continue
+            }
+            try db().transaction {
+                let known = try db().query("SELECT 1 FROM agent_drafts WHERE account=? AND message_id=?",
+                                           [.text(account), .text(messageID)])
+                if known.isEmpty {
+                    let threadValue = ((reply["message"] as? [String: Any])?["threadId"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let threadID = threadValue?.isEmpty == false ? threadValue : nil
+                    let priorThread = try db().query("""
+                        SELECT thread_id FROM agent_drafts WHERE account=? AND draft_id=? AND thread_id IS NOT NULL LIMIT 1
+                        """, [.text(account), .text(draftID)]).first?["thread_id"]?.text
+                    try db().run("INSERT OR REPLACE INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
+                                 [.text(account), .text(draftID), .text(messageID), .opt(threadID ?? priorThread), .int(now())])
+                }
+                try setDraftState(account: account, draft: draftID, pending: 0, gone: 0)
+            }
         }
+        if let firstError { throw firstError }
     }
 
     /// One metadata fetch that fills an old row's reply-chain columns, then returns them.

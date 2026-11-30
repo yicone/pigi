@@ -63,6 +63,7 @@ public actor LocalEngine {
         """,
         agentDraftsTable,
         agentDraftsIndex,
+        agentDraftStateTable,
         "CREATE INDEX IF NOT EXISTS msg_seq ON messages(seq)",
         "CREATE INDEX IF NOT EXISTS msg_date ON messages(account, date)",
         """
@@ -105,17 +106,43 @@ public actor LocalEngine {
         """
     static let agentDraftsIndex = "CREATE INDEX IF NOT EXISTS agent_drafts_draft ON agent_drafts(account, draft_id)"
 
+    /// Per-draft reconcile debt: a marker without a state row counts as pending
+    /// and never checked, which covers databases written before this table existed.
+    static let agentDraftStateTable = """
+        CREATE TABLE IF NOT EXISTS agent_draft_state(
+          account TEXT NOT NULL, draft_id TEXT NOT NULL,
+          pending INTEGER NOT NULL DEFAULT 1, gone INTEGER NOT NULL DEFAULT 0,
+          last_checked INTEGER, PRIMARY KEY(account, draft_id))
+        """
+
+    /// Throws when `agent_drafts` exists with a primary key other than
+    /// (account, message_id). The abandoned (account, draft_id) shape only ever
+    /// lived in unreleased test databases; converting it would guess at
+    /// provenance, so opening stops instead — with zero writes.
+    static func checkAgentDraftsShape(_ store: Store) throws {
+        guard !(try store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_drafts'").isEmpty) else { return }
+        let primary = try store.query("PRAGMA table_info(agent_drafts)")
+            .filter { ($0["pk"]?.int ?? 0) > 0 }
+            .sorted { ($0["pk"]?.int ?? 0) < ($1["pk"]?.int ?? 0) }
+            .compactMap { $0["name"]?.text }
+        if primary != ["account", "message_id"] {
+            throw SQLError(message: "数据库由旧候选版本创建(agent_drafts 结构不兼容),不支持自动迁移,请删除该数据库后重试")
+        }
+    }
+
     /// The single prepare/migration contract applied on every mail.db open path
     /// (`db()` and `AccountConfiguration.open()`). A database stamped by a newer
-    /// build is rejected before any write; everything else — schema replay, the
-    /// legacy `signature_status`/`migrate` fixups and the versioned migration —
-    /// commits or rolls back as one transaction.
+    /// build or an abandoned candidate shape is rejected before any write;
+    /// everything else — schema replay, the legacy `signature_status`/`migrate`
+    /// fixups and the versioned migration — commits or rolls back as one
+    /// transaction.
     static func prepareDatabase(_ store: Store, beforeCommit: (() throws -> Void)? = nil) throws {
         // Read-only first: a newer database must not be modified at all.
         let opened = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
         if opened > Self.databaseVersion {
             throw SQLError(message: "数据库由更新版本创建(\(opened)),请升级后再打开")
         }
+        try Self.checkAgentDraftsShape(store)
         try store.transaction(immediate: true) {
             // Re-read inside the write transaction: another process may have
             // upgraded first or a newer build may have stamped a higher version.
@@ -123,6 +150,7 @@ public actor LocalEngine {
             if current > Self.databaseVersion {
                 throw SQLError(message: "数据库由更新版本创建(\(current)),请升级后再打开")
             }
+            try Self.checkAgentDraftsShape(store)
             for statement in Self.schema { try store.run(statement) }
             if !(try store.query("PRAGMA table_info(messages)")).contains(where: { $0["name"]?.text == "signature_status" }) {
                 try store.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
@@ -420,13 +448,22 @@ public actor LocalEngine {
             guard var acct = try account(email) else { return pollSeconds }
             let s = try db()
             let restart = {
-                try s.run("UPDATE accounts SET history_id=?,page_token=NULL,backfill_done=0 WHERE email=?",
-                          [.opt(profile["historyId"] as? String), .text(email)])
+                try s.transaction {
+                    try s.run("UPDATE accounts SET history_id=?,page_token=NULL,backfill_done=0 WHERE email=?",
+                              [.opt(profile["historyId"] as? String), .text(email)])
+                    // A restart rediscovers drafts from scratch: re-queue all markers.
+                    try self.markAgentDraftsPending(account: email)
+                }
             }
             if acct["history_id"]?.text == nil {
-                _ = try restart()
+                try restart()
             } else if try await !incremental(gm, email, startHistory: acct["history_id"]?.text ?? "") {
-                _ = try restart()
+                try restart()
+            }
+            // A reconcile failure keeps the debt pending: the next sync retries
+            // even when the history cursor did not move.
+            if try hasPendingAgentDrafts(account: email) {
+                try? await reconcileAgentDrafts(gm, account: email)
             }
             acct = try account(email) ?? acct
             if (acct["backfill_done"]?.int ?? 0) == 0 {
@@ -447,6 +484,7 @@ public actor LocalEngine {
 
     func incremental(_ gm: GmailSession, _ email: String, startHistory: String) async throws -> Bool {
         var added = Set<String>(), changed = Set<String>(), deleted = Set<String>()
+        var draftActivity = false
         var token: String?
         var newest = startHistory
         repeat {
@@ -456,11 +494,22 @@ public actor LocalEngine {
             do { reply = try await gm.json("history", query: query) }
             catch let error as GmailFailure where error.status == 404 { return false }
             for h in reply["history"] as? [[String: Any]] ?? [] {
-                for x in h["messagesAdded"] as? [[String: Any]] ?? [] { if let id = (x["message"] as? [String: Any])?["id"] as? String { added.insert(id) } }
-                for key in ["labelsAdded", "labelsRemoved"] {
-                    for x in h[key] as? [[String: Any]] ?? [] { if let id = (x["message"] as? [String: Any])?["id"] as? String { changed.insert(id) } }
+                for x in h["messagesAdded"] as? [[String: Any]] ?? [] {
+                    guard let message = x["message"] as? [String: Any], let id = message["id"] as? String else { continue }
+                    added.insert(id)
+                    if (message["labelIds"] as? [String] ?? []).contains("DRAFT") { draftActivity = true }
                 }
-                for x in h["messagesDeleted"] as? [[String: Any]] ?? [] { if let id = (x["message"] as? [String: Any])?["id"] as? String { deleted.insert(id) } }
+                for key in ["labelsAdded", "labelsRemoved"] {
+                    for x in h[key] as? [[String: Any]] ?? [] {
+                        if let id = (x["message"] as? [String: Any])?["id"] as? String { changed.insert(id) }
+                        if (x["labelIds"] as? [String] ?? []).contains("DRAFT") { draftActivity = true }
+                    }
+                }
+                for x in h["messagesDeleted"] as? [[String: Any]] ?? [] {
+                    guard let id = (x["message"] as? [String: Any])?["id"] as? String else { continue }
+                    deleted.insert(id)
+                    if (try? isAgentDraft(account: email, messageID: id)) == true { draftActivity = true }
+                }
             }
             newest = reply["historyId"] as? String ?? newest
             token = reply["nextPageToken"] as? String
@@ -477,16 +526,15 @@ public actor LocalEngine {
             }
         }
         for id in deleted { markDeleted(email, id) }
-        // A Gmail-side draft edit swaps the message id: when this cycle touched
-        // draft activity and the account has markers, reconcile provenance.
-        // Ordinary syncs and reconcile failures never fail the sync.
-        let touchedDraft = added.contains { storedLabels(email, $0).contains("DRAFT") }
-            || deleted.contains { (try? isAgentDraft(account: email, messageID: $0)) == true }
-        if touchedDraft,
-           (try? db().query("SELECT 1 FROM agent_drafts WHERE account=? LIMIT 1", [.text(email)]).isEmpty) == false {
-            try? await reconcileAgentDrafts(gm, account: email)
+        if !draftActivity, added.contains(where: { storedLabels(email, $0).contains("DRAFT") }) {
+            draftActivity = true
         }
-        try db().run("UPDATE accounts SET history_id=? WHERE email=?", [.text(newest), .text(email)])
+        // Draft activity re-queues every known marker for reconcile; the mark and
+        // the cursor write commit or roll back together so a failure retries later.
+        try db().transaction {
+            if draftActivity { try markAgentDraftsPending(account: email) }
+            try db().run("UPDATE accounts SET history_id=? WHERE email=?", [.text(newest), .text(email)])
+        }
         return true
     }
 

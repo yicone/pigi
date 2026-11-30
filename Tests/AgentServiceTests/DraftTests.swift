@@ -362,6 +362,8 @@ final class DraftTests: XCTestCase {
         for account in ["a@example.test", "b@example.test"] {
             try await engine.run("INSERT INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,1)",
                                  [.text(account), .text("d-\(account)"), .text("m-\(account)"), .opt("t")])
+            try await engine.run("INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked) VALUES(?,?,0,1,1)",
+                                 [.text(account), .text("d-\(account)")])
         }
         let privacy = await MainActor.run {
             TranslationPrivacySettings(defaults: UserDefaults(suiteName: "pigi.draft.tests.\(UUID().uuidString)")!)
@@ -370,6 +372,9 @@ final class DraftTests: XCTestCase {
         let rows = try await markers(engine)
         XCTAssertEqual(rows.count, 1)
         XCTAssertEqual(rows[0]["account"]?.text, "b@example.test")
+        let states = try await engine.rows("SELECT * FROM agent_draft_state")
+        XCTAssertEqual(states.count, 1)
+        XCTAssertEqual(states[0]["account"]?.text, "b@example.test")
     }
 
     // MARK: response id validation
@@ -440,6 +445,8 @@ final class DraftTests: XCTestCase {
         transport.responder = { _, _, _ in Data(#"{"id":"D","message":{"id":"M1","threadId":"t-1"}}"#.utf8) }
         let result = try await engine.createGmailDraft(account: account, to: ["a@b.test"], text: "x")
         XCTAssertEqual(result.draftID, "D")
+        // A fresh draft starts checked; draft activity re-queues it for reconcile.
+        try await engine.markAgentDraftsPending(account: account)
         // Gmail-side edit: same draft id, new message id.
         transport.responder = { _, _, _ in Data(#"{"id":"D","message":{"id":"M2","threadId":"t-1"}}"#.utf8) }
         try await engine.reconcileAgentDrafts(gm, account: account)
@@ -451,11 +458,13 @@ final class DraftTests: XCTestCase {
         XCTAssertEqual(rows.count, 2)
         XCTAssertEqual(Set(rows.map { $0["draft_id"]?.text }), ["D"])
         XCTAssertEqual(Set(rows.map { $0["thread_id"]?.text }), ["t-1"])
-        // Idempotent: a second reconcile inserts nothing.
+        // Debt cleared: a second pass owes no GET at all.
         try await engine.reconcileAgentDrafts(gm, account: account)
         let recount = try await markers(engine)
         XCTAssertEqual(recount.count, 2)
-        XCTAssertEqual(transport.paths.filter { $0.hasPrefix("drafts/") }, ["drafts/D", "drafts/D"])
+        XCTAssertEqual(transport.paths.filter { $0.hasPrefix("drafts/") }, ["drafts/D"])
+        let pending = try await engine.hasPendingAgentDrafts(account: account)
+        XCTAssertFalse(pending)
         transport.assertDraftsOnly()
     }
 
@@ -471,12 +480,23 @@ final class DraftTests: XCTestCase {
         XCTAssertEqual(kept.count, 1)
         let keptMarked = try await engine.isAgentDraft(account: account, messageID: "M1")
         XCTAssertTrue(keptMarked)
-        // Non-404 failures propagate to the caller (sync swallows them itself).
+        let state = try await engine.rows("SELECT * FROM agent_draft_state WHERE draft_id='D'")
+        XCTAssertEqual(state.count, 1)
+        XCTAssertEqual(state[0]["gone"]?.int, 1)
+        XCTAssertEqual(state[0]["pending"]?.int, 0)
+        // Nothing pending: a quiet pass issues no GET.
+        try await engine.reconcileAgentDrafts(gm, account: account)
+        XCTAssertEqual(transport.paths.filter { $0.hasPrefix("drafts/") }, ["drafts/D"])
+        // Re-queued (e.g. by later draft activity): a non-404 failure propagates
+        // to the caller (sync swallows it) and the draft stays pending.
+        try await engine.markAgentDraftsPending(account: account)
         transport.responder = { _, _, _ in throw GmailFailure(status: 500, detail: "synthetic") }
         do {
             try await engine.reconcileAgentDrafts(gm, account: account)
             XCTFail("non-404 must rethrow")
         } catch { XCTAssertTrue(error is GmailFailure) }
+        let stillPending = try await engine.hasPendingAgentDrafts(account: account)
+        XCTAssertTrue(stillPending)
         transport.assertDraftsOnly()
     }
 
@@ -502,7 +522,7 @@ final class DraftTests: XCTestCase {
         transport.assertDraftsOnly()
     }
 
-    // MARK: reconcile wiring inside incremental sync
+    // MARK: reconcile wiring inside sync
 
     private static func gmailMessageJSON(id: String, threadID: String = "t-1", labels: [String]) -> Data {
         let body = Data("draft body".utf8).base64EncodedString()
@@ -513,17 +533,41 @@ final class DraftTests: XCTestCase {
         return Data(json.utf8)
     }
 
-    func testIncrementalSyncReconcilesAfterDraftActivity() async throws {
+    private static func profileJSON(_ historyID: String = "h9") -> Data {
+        Data("{\"historyId\":\"\(historyID)\",\"messagesTotal\":0}".utf8)
+    }
+
+    /// Positions the account for an incremental cycle: history cursor set and the
+    /// initial backfill already done, so `syncGmail` reaches the reconcile block.
+    private func prepareSync(_ engine: LocalEngine, historyID: String? = "h0") async throws {
+        try await engine.run("UPDATE accounts SET history_id=?,backfill_done=1 WHERE email=?",
+                             [.opt(historyID), .text(account)])
+    }
+
+    private func draftGets(_ transport: GmailTransport) -> [String] {
+        transport.paths.filter { $0.hasPrefix("drafts/") }
+    }
+
+    private func draftState(_ engine: LocalEngine, _ draftID: String) async throws -> SQLRow? {
+        try await engine.rows("SELECT * FROM agent_draft_state WHERE draft_id=?", [.text(draftID)]).first
+    }
+
+    private func seedMarker(_ engine: LocalEngine, draft: String, message: String,
+                            account: String? = nil, createdAt: Int = 1) async throws {
+        try await engine.run("INSERT INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
+                             [.text(account ?? self.account), .text(draft), .text(message), .text("t-1"), .int(createdAt)])
+    }
+
+    func testSyncReconcilesAfterDraftActivity() async throws {
         let (engine, transport) = try await makeEngine()
-        let session = await engine.gmailSession(account)
-        let gm = try XCTUnwrap(session)
+        try await prepareSync(engine)
         // Marker for draft D's old message id M1; Gmail edited it into M2.
-        try await engine.run("INSERT INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,1)",
-                             [.text(account), .text("D"), .text("M1"), .text("t-1")])
+        try await seedMarker(engine, draft: "D", message: "M1")
         transport.responder = { path, _, _ in
             switch path {
+            case "profile": return Self.profileJSON()
             case "history":
-                return Data(#"{"history":[{"messagesDeleted":[{"message":{"id":"M1"}}],"messagesAdded":[{"message":{"id":"M2"}}]}],"historyId":"h9"}"#.utf8)
+                return Data(#"{"history":[{"messagesDeleted":[{"message":{"id":"M1"}}],"messagesAdded":[{"message":{"id":"M2","labelIds":["DRAFT"]}}]}],"historyId":"h9"}"#.utf8)
             case "messages/M2":
                 return Self.gmailMessageJSON(id: "M2", labels: ["DRAFT"])
             case "drafts/D":
@@ -532,59 +576,373 @@ final class DraftTests: XCTestCase {
                 return Data("{}".utf8)
             }
         }
-        let progressed = try await engine.incremental(gm, account, startHistory: "h0")
-        XCTAssertTrue(progressed)
+        _ = await engine.syncGmail(account)
         let keptM1 = try await engine.isAgentDraft(account: account, messageID: "M1")
         let keptM2 = try await engine.isAgentDraft(account: account, messageID: "M2")
         XCTAssertTrue(keptM1)
         XCTAssertTrue(keptM2)
-        XCTAssertEqual(transport.paths.filter { $0.hasPrefix("drafts/") }, ["drafts/D"])
+        XCTAssertEqual(draftGets(transport), ["drafts/D"])
+        let state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["pending"]?.int, 0)
+        XCTAssertEqual(state?["gone"]?.int, 0)
         transport.assertDraftsOnly()
     }
 
-    func testIncrementalWithoutDraftActivityNeverReadsDrafts() async throws {
+    func testSyncWithoutPendingDebtOrDraftActivityReadsNoDrafts() async throws {
         let (engine, transport) = try await makeEngine()
-        let session = await engine.gmailSession(account)
-        let gm = try XCTUnwrap(session)
-        // The account has a marker, but this cycle involves no draft activity.
-        try await engine.run("INSERT INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,1)",
-                             [.text(account), .text("D"), .text("M1"), .text("t-1")])
+        try await prepareSync(engine)
+        // The marker's debt is already settled.
+        try await seedMarker(engine, draft: "D", message: "M1")
+        try await engine.run("INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked) VALUES(?,?,0,0,1)",
+                             [.text(account), .text("D")])
         transport.responder = { path, _, _ in
             switch path {
+            case "profile": return Self.profileJSON()
             case "history":
-                return Data(#"{"history":[{"messagesAdded":[{"message":{"id":"M9"}}]}],"historyId":"h9"}"#.utf8)
+                return Data(#"{"history":[{"labelsAdded":[{"message":{"id":"M9"},"labelIds":["UNREAD"]}]}],"historyId":"h9"}"#.utf8)
             case "messages/M9":
-                return Self.gmailMessageJSON(id: "M9", labels: ["INBOX"])
+                return Self.gmailMessageJSON(id: "M9", labels: ["INBOX", "UNREAD"])
             default:
                 return Data("{}".utf8)
             }
         }
-        let progressed = try await engine.incremental(gm, account, startHistory: "h0")
-        XCTAssertTrue(progressed)
-        XCTAssertTrue(transport.paths.filter { $0.hasPrefix("drafts/") }.isEmpty)
+        _ = await engine.syncGmail(account)
+        XCTAssertTrue(draftGets(transport).isEmpty)
         transport.assertDraftsOnly()
     }
 
-    func testReconcileErrorInsideSyncDoesNotFailTheSync() async throws {
+    // MARK: triggers
+
+    func testLabelsAddedDraftTriggersReconcile() async throws {
+        try await assertHistoryTrigger(#"{"history":[{"labelsAdded":[{"message":{"id":"M9"},"labelIds":["DRAFT"]}]}],"historyId":"h9"}"#)
+    }
+
+    func testLabelsRemovedDraftTriggersReconcile() async throws {
+        try await assertHistoryTrigger(#"{"history":[{"labelsRemoved":[{"message":{"id":"M9"},"labelIds":["DRAFT"]}]}],"historyId":"h9"}"#)
+    }
+
+    func testMessagesAddedWithDraftLabelTriggersReconcile() async throws {
+        try await assertHistoryTrigger(#"{"history":[{"messagesAdded":[{"message":{"id":"M2","labelIds":["DRAFT"]}}]}],"historyId":"h9"}"#)
+    }
+
+    /// Any of the draft-activity history shapes must mark pending and reconcile.
+    private func assertHistoryTrigger(_ historyJSON: String) async throws {
         let (engine, transport) = try await makeEngine()
-        let session = await engine.gmailSession(account)
-        let gm = try XCTUnwrap(session)
-        try await engine.run("INSERT INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,1)",
-                             [.text(account), .text("D"), .text("M1"), .text("t-1")])
+        try await prepareSync(engine)
+        // Debt already settled — without the trigger this sync would read nothing.
+        try await seedMarker(engine, draft: "D", message: "M1")
+        try await engine.run("INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked) VALUES(?,?,0,0,1)",
+                             [.text(account), .text("D")])
         transport.responder = { path, _, _ in
             switch path {
-            case "history":
-                return Data(#"{"history":[{"messagesDeleted":[{"message":{"id":"M1"}}]}],"historyId":"h9"}"#.utf8)
+            case "profile": return Self.profileJSON()
+            case "history": return Data(historyJSON.utf8)
+            case "messages/M2", "messages/M9":
+                let id = String(path.dropFirst("messages/".count))
+                return Self.gmailMessageJSON(id: id, labels: ["DRAFT"])
             case "drafts/D":
-                throw GmailFailure(status: 500, detail: "synthetic")
+                return Data(#"{"id":"D","message":{"id":"M2","threadId":"t-1"}}"#.utf8)
             default:
                 return Data("{}".utf8)
             }
         }
-        let progressed = try await engine.incremental(gm, account, startHistory: "h0")
-        XCTAssertTrue(progressed, "a failing reconcile must not fail the sync")
+        _ = await engine.syncGmail(account)
+        XCTAssertEqual(draftGets(transport), ["drafts/D"])
+        let state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["pending"]?.int, 0)
+        XCTAssertEqual(state?["gone"]?.int, 0)
+        let marked = try await engine.isAgentDraft(account: account, messageID: "M2")
+        XCTAssertTrue(marked)
+        transport.assertDraftsOnly()
+    }
+
+    func testMarkPendingFailureLeavesCursorBehind() async throws {
+        let (engine, transport) = try await makeEngine()
+        try await prepareSync(engine)
+        let session = await engine.gmailSession(account)
+        let gm = try XCTUnwrap(session)
+        try await seedMarker(engine, draft: "D", message: "M1")
+        // Inject the mark-every-pending failure: the state table is gone.
+        try await engine.run("DROP TABLE agent_draft_state")
+        transport.responder = { path, _, _ in
+            switch path {
+            case "history":
+                return Data(#"{"history":[{"labelsAdded":[{"message":{"id":"M9"},"labelIds":["DRAFT"]}]}],"historyId":"h9"}"#.utf8)
+            case "messages/M9":
+                return Self.gmailMessageJSON(id: "M9", labels: ["DRAFT"])
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        do {
+            _ = try await engine.incremental(gm, account, startHistory: "h0")
+            XCTFail("mark failure must fail the incremental")
+        } catch { XCTAssertTrue(error is SQLError) }
+        // The mark and the cursor write roll back together.
+        let row = try await engine.rows("SELECT history_id FROM accounts WHERE email=?", [.text(account)])
+        XCTAssertEqual(row.first?["history_id"]?.text, "h0")
+        transport.assertDraftsOnly()
+    }
+
+    // MARK: restarts
+
+    func testInitialSyncReconcilesMarkedDrafts() async throws {
+        let (engine, transport) = try await makeEngine()
+        try await prepareSync(engine, historyID: nil)
+        // A 9ef9614-shaped marker: no state row, so it counts as pending.
+        try await seedMarker(engine, draft: "D", message: "M1")
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "messages": return Data(#"{"messages":[]}"#.utf8)
+            case "drafts/D":
+                return Data(#"{"id":"D","message":{"id":"M2","threadId":"t-1"}}"#.utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        _ = await engine.syncGmail(account)
+        XCTAssertEqual(draftGets(transport), ["drafts/D"])
+        let marked = try await engine.isAgentDraft(account: account, messageID: "M2")
+        XCTAssertTrue(marked)
+        transport.assertDraftsOnly()
+    }
+
+    func testExpiredHistoryRestartReconcilesMarkedDrafts() async throws {
+        let (engine, transport) = try await makeEngine()
+        try await prepareSync(engine)
+        try await seedMarker(engine, draft: "D", message: "M1")
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "history": throw GmailFailure(status: 404, detail: "history expired")
+            case "messages": return Data(#"{"messages":[]}"#.utf8)
+            case "drafts/D":
+                return Data(#"{"id":"D","message":{"id":"M2","threadId":"t-1"}}"#.utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        _ = await engine.syncGmail(account)
+        XCTAssertEqual(draftGets(transport), ["drafts/D"])
+        let marked = try await engine.isAgentDraft(account: account, messageID: "M2")
+        XCTAssertTrue(marked)
         let history = try await engine.rows("SELECT history_id FROM accounts WHERE email=?", [.text(account)])
         XCTAssertEqual(history.first?["history_id"]?.text, "h9")
+        transport.assertDraftsOnly()
+    }
+
+    // MARK: queue fairness and failure compensation
+
+    func testReconcileCoversEveryPendingDraftAcrossPasses() async throws {
+        let (engine, transport) = try await makeEngine()
+        let session = await engine.gmailSession(account)
+        let gm = try XCTUnwrap(session)
+        try await engine.run("INSERT INTO accounts(email,kind) VALUES('other@example.test','gmail')")
+        for index in 0..<120 {
+            try await seedMarker(engine, draft: "d\(index)", message: "old-\(index)", createdAt: index)
+        }
+        try await seedMarker(engine, draft: "dX", message: "oldX", account: "other@example.test")
+        transport.responder = { path, _, _ in
+            let draftID = String(path.dropFirst("drafts/".count))
+            return Data("{\"id\":\"\(draftID)\",\"message\":{\"id\":\"new-\(draftID)\",\"threadId\":\"t\"}}".utf8)
+        }
+        try await engine.reconcileAgentDrafts(gm, account: account)
+        XCTAssertEqual(draftGets(transport).count, 100, "one pass is bounded by the limit")
+        try await engine.reconcileAgentDrafts(gm, account: account)
+        XCTAssertEqual(draftGets(transport).count, 120, "leftover debt is not dropped")
+        for index in 0..<120 {
+            let marked = try await engine.isAgentDraft(account: account, messageID: "new-d\(index)")
+            XCTAssertTrue(marked, "draft d\(index) starved")
+        }
+        XCTAssertFalse(transport.paths.contains("drafts/dX"), "other accounts are never read")
+        transport.assertDraftsOnly()
+    }
+
+    func testGoneDraftsDoNotStarveLiveOnesAndQuietSyncsGetNothing() async throws {
+        let (engine, transport) = try await makeEngine()
+        let session = await engine.gmailSession(account)
+        let gm = try XCTUnwrap(session)
+        // Live drafts carry the oldest markers and sort first in the queue.
+        for index in 0..<10 {
+            try await seedMarker(engine, draft: "a-live\(index)", message: "live-old\(index)", createdAt: index)
+        }
+        for index in 0..<150 {
+            try await seedMarker(engine, draft: "z-dead\(index)", message: "dead-old\(index)", createdAt: 100 + index)
+        }
+        transport.responder = { path, _, _ in
+            let draftID = String(path.dropFirst("drafts/".count))
+            if draftID.hasPrefix("a-live") {
+                return Data("{\"id\":\"\(draftID)\",\"message\":{\"id\":\"live-new-\(draftID)\"}}".utf8)
+            }
+            throw GmailFailure(status: 404, detail: "sent elsewhere")
+        }
+        try await engine.reconcileAgentDrafts(gm, account: account)
+        XCTAssertEqual(draftGets(transport).count, 100)
+        for index in 0..<10 {
+            let marked = try await engine.isAgentDraft(account: account, messageID: "live-new-a-live\(index)")
+            XCTAssertTrue(marked, "live draft a-live\(index) must not starve behind 404s")
+        }
+        var gone = try await engine.rows("SELECT COUNT(*) AS n FROM agent_draft_state WHERE account=? AND gone=1", [.text(account)])
+        XCTAssertEqual(gone.first?["n"]?.int, 90)
+        try await engine.reconcileAgentDrafts(gm, account: account)
+        gone = try await engine.rows("SELECT COUNT(*) AS n FROM agent_draft_state WHERE account=? AND gone=1", [.text(account)])
+        XCTAssertEqual(gone.first?["n"]?.int, 150)
+        // All 404 markers stay; the debt is fully settled.
+        let markerCount = try await engine.rows("SELECT COUNT(*) AS n FROM agent_drafts WHERE account=?", [.text(account)])
+        XCTAssertEqual(markerCount.first?["n"]?.int, 170)
+        let pending = try await engine.hasPendingAgentDrafts(account: account)
+        XCTAssertFalse(pending)
+        // A quiet sync with no new activity issues zero draft GETs.
+        try await prepareSync(engine, historyID: "h9")
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "history": return Data(#"{"history":[],"historyId":"h9"}"#.utf8)
+            default: return Data("{}".utf8)
+            }
+        }
+        _ = await engine.syncGmail(account)
+        XCTAssertEqual(draftGets(transport).count, 160, "nothing new after the second sync")
+        transport.assertDraftsOnly()
+    }
+
+    func testSyncAdvancesCursorButKeepsFailedDraftPendingAndRetries() async throws {
+        let (engine, transport) = try await makeEngine()
+        try await prepareSync(engine)
+        try await seedMarker(engine, draft: "D1", message: "M1")
+        try await seedMarker(engine, draft: "D2", message: "M2")
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "history":
+                return Data(#"{"history":[{"labelsAdded":[{"message":{"id":"M9"},"labelIds":["DRAFT"]}]}],"historyId":"h9"}"#.utf8)
+            case "messages/M9":
+                return Self.gmailMessageJSON(id: "M9", labels: ["DRAFT"])
+            case "drafts/D1":
+                throw GmailFailure(status: 500, detail: "synthetic")
+            case "drafts/D2":
+                return Data(#"{"id":"D2","message":{"id":"M2-new","threadId":"t-1"}}"#.utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        _ = await engine.syncGmail(account)
+        // The cursor advanced even though one reconcile item failed.
+        let history = try await engine.rows("SELECT history_id FROM accounts WHERE email=?", [.text(account)])
+        XCTAssertEqual(history.first?["history_id"]?.text, "h9")
+        let d1 = try await draftState(engine, "D1")
+        XCTAssertEqual(d1?["pending"]?.int, 1)
+        // The other draft in the same pass still succeeded.
+        let markedD2 = try await engine.isAgentDraft(account: account, messageID: "M2-new")
+        XCTAssertTrue(markedD2)
+        // An unchanged cursor with no history activity still retries the debt.
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "history": return Data(#"{"history":[],"historyId":"h9"}"#.utf8)
+            case "drafts/D1":
+                return Data(#"{"id":"D1","message":{"id":"M1-new","threadId":"t-1"}}"#.utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        _ = await engine.syncGmail(account)
+        let markedD1 = try await engine.isAgentDraft(account: account, messageID: "M1-new")
+        XCTAssertTrue(markedD1)
+        let settled = try await draftState(engine, "D1")
+        XCTAssertEqual(settled?["pending"]?.int, 0)
+        transport.assertDraftsOnly()
+    }
+
+    func testReconcileFailureKindsStayPending() async throws {
+        let (engine, transport) = try await makeEngine()
+        let session = await engine.gmailSession(account)
+        let gm = try XCTUnwrap(session)
+        try await seedMarker(engine, draft: "D", message: "M1")
+        // Transport error: pending stays, error surfaces to the caller.
+        transport.responder = { _, _, _ in throw URLError(.timedOut) }
+        do {
+            try await engine.reconcileAgentDrafts(gm, account: account)
+            XCTFail("transport error must rethrow")
+        } catch { XCTAssertTrue(error is URLError) }
+        var state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["pending"]?.int, 1)
+        // A 200 with a blank message id is also a failure: still pending.
+        transport.responder = { _, _, _ in Data(#"{"id":"D","message":{"id":"  "}}"#.utf8) }
+        do {
+            try await engine.reconcileAgentDrafts(gm, account: account)
+            XCTFail("blank id must rethrow")
+        } catch { XCTAssertTrue(error is SQLError) }
+        state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["pending"]?.int, 1)
+        transport.assertDraftsOnly()
+    }
+
+    // MARK: gone then backfill
+
+    func testGoneDraftIsRequeuedBehindLiveOnesAndBackfilled() async throws {
+        let (engine, transport) = try await makeEngine()
+        try await prepareSync(engine)
+        let session = await engine.gmailSession(account)
+        let gm = try XCTUnwrap(session)
+        try await seedMarker(engine, draft: "D", message: "M1")
+        try await seedMarker(engine, draft: "L", message: "L1")
+        // D is remotely gone for now.
+        transport.responder = { path, _, _ in
+            if path == "drafts/D" { throw GmailFailure(status: 404, detail: "gone") }
+            return Data(#"{"id":"L","message":{"id":"L2","threadId":"t"}}"#.utf8)
+        }
+        try await engine.reconcileAgentDrafts(gm, account: account)
+        var state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["gone"]?.int, 1)
+        // Draft activity re-queues even gone drafts; Gmail now answers D again.
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "history":
+                return Data(#"{"history":[{"labelsAdded":[{"message":{"id":"M9"},"labelIds":["DRAFT"]}]}],"historyId":"h9"}"#.utf8)
+            case "messages/M9":
+                return Self.gmailMessageJSON(id: "M9", labels: ["DRAFT"])
+            case "drafts/D":
+                return Data(#"{"id":"D","message":{"id":"M3","threadId":"t-1"}}"#.utf8)
+            case "drafts/L":
+                return Data(#"{"id":"L","message":{"id":"L2","threadId":"t"}}"#.utf8)
+            default:
+                return Data("{}".utf8)
+            }
+        }
+        _ = await engine.syncGmail(account)
+        // Live drafts sort before gone ones: L was read first.
+        XCTAssertEqual(draftGets(transport).suffix(2), ["drafts/L", "drafts/D"])
+        let marked = try await engine.isAgentDraft(account: account, messageID: "M3")
+        XCTAssertTrue(marked)
+        state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["gone"]?.int, 0)
+        XCTAssertEqual(state?["pending"]?.int, 0)
+        transport.assertDraftsOnly()
+    }
+
+    // MARK: state row lifecycle
+
+    func testCreateWritesSettledStateAndFreshDraftSyncsReadNothing() async throws {
+        let (engine, transport) = try await makeEngine()
+        try await prepareSync(engine)
+        transport.responder = { path, _, _ in
+            switch path {
+            case "profile": return Self.profileJSON()
+            case "history": return Data(#"{"history":[],"historyId":"h9"}"#.utf8)
+            default: return Data(#"{"id":"D","message":{"id":"M","threadId":"t"}}"#.utf8)
+            }
+        }
+        _ = try await engine.createGmailDraft(account: account, to: ["a@b.test"], text: "x")
+        let state = try await draftState(engine, "D")
+        XCTAssertEqual(state?["pending"]?.int, 0)
+        XCTAssertEqual(state?["gone"]?.int, 0)
+        XCTAssertNotNil(state?["last_checked"]?.int)
+        // A fresh draft owes the next sync nothing.
+        _ = await engine.syncGmail(account)
+        XCTAssertTrue(draftGets(transport).isEmpty)
         transport.assertDraftsOnly()
     }
 }

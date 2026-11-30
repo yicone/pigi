@@ -18,7 +18,7 @@ struct AddProtonSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("添加 / 重新登录 Proton").font(.title2)
-            Text("只读同步，不改变已读状态。登录后会话保存在本机钥匙串；解密正文保存在本机邮件库。")
+            Text("打开邮件会将已读状态同步到 Proton；其他邮件操作仍为只读。登录后会话保存在本机钥匙串；解密正文保存在本机邮件库。")
                 .font(.callout).foregroundStyle(.secondary)
             if let challenge = prompt.pending {
                 if let error = challenge.failure { Text(error.localizedDescription).foregroundStyle(.red) }

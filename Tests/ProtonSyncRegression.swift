@@ -35,6 +35,7 @@ enum Keychain {
 @MainActor enum MainWindow { static func show() {} }
 
 actor FixtureProton: ProtonSyncRemote {
+    func markRead(id: String) async throws { throw ProtonHelperError.unknownMethod }
     var snapshotPages = ["": ["one", "two"], "two": [String]()]
     var rows: [String: ProtonSyncMetadata] = [:]
     var bodies: [String: ProtonMessageBody] = [:]

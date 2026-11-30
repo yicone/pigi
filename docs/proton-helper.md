@@ -7,7 +7,7 @@ UID, access/refresh tokens and the derived unlock secret in one application
 Keychain item per canonical account email. Login passwords and OTPs are not
 persisted. Keychain writes fail closed. Re-login replaces only the same account;
 removing/replacing a session disables its subsequent Keychain writes.
-There is no send operation or mailbox mutation API.
+The only mail mutation is `mark_read`; send, mark-unread, star, move and delete remain unsupported.
 
 ## Protocol v1
 
@@ -33,7 +33,7 @@ Synthetic handshake (contains no account data):
 
 ```json
 {"version":1,"id":1,"method":"hello","params":{}}
-{"version":1,"id":1,"result":{"protocol":1,"helper_version":"0.4.0","max_frame_bytes":8388608,"methods":["configure_network","begin_login","continue_login","login","list","decrypt","logout","snapshot","metadata","labels","latest","events","session","resume"]}}
+{"version":1,"id":1,"result":{"protocol":1,"helper_version":"0.5.0","max_frame_bytes":8388608,"methods":["configure_network","begin_login","continue_login","login","list","decrypt","logout","snapshot","metadata","labels","latest","events","session","resume","mark_read"]}}
 ```
 
 | Method | Params | Result |
@@ -43,6 +43,7 @@ Synthetic handshake (contains no account data):
 | `login` | `username`, `password`; optional `mailbox_password`, `otp` strings | `{"authenticated":true}` |
 | `list` | `page` ≥ 0, `limit` 1–100 | Array of `{id,subject,time,unread}` for inbox, newest first; time is Unix seconds |
 | `decrypt` | `id` nonempty, ≤1024 bytes | `{body,mime_type,signature_status:"unverified"}`; UTF-8 plaintext decrypted locally with matching AddressID key |
+| `mark_read` | `id` (same validation as `metadata`), no other fields | `{marked_read:true}` after authenticated `PUT /mail/v4/messages/read` for that one message |
 | `snapshot` | `after` stable ID (empty initially), `limit` 1–100 | Array of message IDs from all folders; uses `AfterID`, not page offsets |
 | `metadata` | `id` | `{id,subject,time,unread,sender_name,sender_email,labels,size}`; time is Unix seconds |
 | `labels` | `{}` | Array of `{id,name,parent,type}`; user labels and folders |

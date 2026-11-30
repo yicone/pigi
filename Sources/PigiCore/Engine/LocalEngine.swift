@@ -1,8 +1,8 @@
 import Foundation
 
-/// The mail engine that runs inside the app: syncs Gmail (REST API), IMAP, and read-only Proton
+/// The mail engine that runs inside the app: syncs Gmail (REST API), IMAP, and Proton
 /// mailboxes into a local SQLite database with full-text search. Gmail and IMAP can apply read /
-/// star / archive / delete back to the server. Proton never mutates remote state.
+/// star / archive / delete back to the server. Proton only supports marking messages read.
 public actor LocalEngine {
     public static let shared = LocalEngine()
 

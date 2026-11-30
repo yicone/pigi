@@ -91,6 +91,40 @@ final class DatabaseMigrationTests: XCTestCase {
         try store.query("PRAGMA user_version").first?["user_version"]?.int ?? -1
     }
 
+    /// Serializes one SQLValue for snapshot comparison.
+    private func cell(_ value: SQLValue?) -> String {
+        switch value {
+        case .none, .null: return "NULL"
+        case .int(let int): return "i:\(int)"
+        case .text(let text): return "t:\(text)"
+        case .blob(let blob): return "b:\(blob.base64EncodedString())"
+        }
+    }
+
+    /// A complete snapshot of the database: every sqlite_master row, the
+    /// user_version and every row of every ordinary table (FTS5 shadow tables
+    /// excluded; the `fts` virtual table's content is included). Used to prove
+    /// that a rejected or rolled-back prepare leaves the file byte-for-byte
+    /// equivalent at the schema/data level.
+    private func snapshot(_ store: Store) throws -> String {
+        var lines = ["user_version=\(try userVersion(store))"]
+        let objects = try store.query("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")
+        for object in objects {
+            lines.append("object|\(cell(object["type"]))|\(cell(object["name"]))|\(cell(object["tbl_name"]))|\(cell(object["sql"]))")
+        }
+        let tables = objects.filter { $0["type"]?.text == "table" }
+            .compactMap { $0["name"]?.text }
+            .filter { !$0.hasPrefix("fts_") }
+            .sorted()
+        for table in tables {
+            for row in try store.query("SELECT * FROM \"\(table)\" ORDER BY rowid") {
+                let cells = row.keys.sorted().map { "\($0)=\(cell(row[$0]))" }.joined(separator: ",")
+                lines.append("row|\(table)|\(cells)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private let newColumns: Set<String> = ["message_id", "in_reply_to", "references_hdr", "cc", "reply_to"]
 
     func testFreshDatabaseIsStampedAtCurrentVersion() throws {
@@ -99,6 +133,7 @@ final class DatabaseMigrationTests: XCTestCase {
         XCTAssertEqual(try userVersion(store), 1)
         XCTAssertTrue(newColumns.isSubset(of: try messageColumns(store)))
         XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_drafts'").count, 1)
+        XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_drafts_draft'").count, 1)
         // Re-opening is a no-op, not a second migration.
         try LocalEngine.prepareDatabase(store)
         XCTAssertEqual(try userVersion(store), 1)
@@ -151,13 +186,18 @@ final class DatabaseMigrationTests: XCTestCase {
 
     func testForcedFailureRollsBackWholeMigration() throws {
         let store = try makeOldDatabase()
+        let before = try snapshot(store)
         XCTAssertThrowsError(try LocalEngine.prepareDatabase(store, beforeCommit: {
             throw SQLError(message: "synthetic migration failure")
         }))
+        // The whole open is one transaction: schema replay, fixups and the
+        // versioned migration all roll back together.
+        XCTAssertEqual(try snapshot(store), before)
         XCTAssertEqual(try userVersion(store), 0)
         for name in newColumns {
             XCTAssertFalse(try messageColumns(store).contains(name), name)
         }
+        XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name LIKE 'agent_drafts%'").count, 0)
         // Old rows are still readable and unchanged after the rollback.
         XCTAssertEqual(try store.query("SELECT * FROM messages").count, 2)
         XCTAssertEqual(try store.query("SELECT subject FROM messages WHERE id='m2'").first?["subject"]?.text, "Second")
@@ -172,17 +212,32 @@ final class DatabaseMigrationTests: XCTestCase {
     func testNewerVersionDatabaseIsRejectedUntouched() throws {
         let store = try makeOldDatabase()
         try store.run("PRAGMA user_version=99")
+        let before = try snapshot(store)
         XCTAssertThrowsError(try LocalEngine.prepareDatabase(store)) {
             XCTAssertTrue($0 is SQLError)
         }
         XCTAssertEqual(try userVersion(store), 99)
+        // The version check precedes every write: not even the schema replay runs.
+        XCTAssertEqual(try snapshot(store), before)
         XCTAssertFalse(newColumns.contains(where: { (try? messageColumns(store))?.contains($0) == true }))
-        XCTAssertEqual(try store.query("SELECT * FROM messages").count, 2)
-        XCTAssertEqual(try store.query("SELECT * FROM fts").count, 2)
+        XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_drafts'").count, 0)
         // AccountConfiguration.open() shares the same refusal.
         XCTAssertThrowsError(try AccountConfiguration(path: path).emails(kind: "gmail")) {
             XCTAssertTrue($0 is SQLError)
         }
         XCTAssertEqual(try userVersion(store), 99)
+        XCTAssertEqual(try snapshot(store), before)
+    }
+
+    func testNewerVersionEmptyDatabaseIsRejectedUntouched() throws {
+        let store = try Store(path: path)
+        try store.run("PRAGMA user_version=99")
+        let before = try snapshot(store)
+        XCTAssertThrowsError(try LocalEngine.prepareDatabase(store)) {
+            XCTAssertTrue($0 is SQLError)
+        }
+        // sqlite_master must still be empty: no schema replay ran at all.
+        XCTAssertEqual(try store.query("SELECT * FROM sqlite_master").count, 0)
+        XCTAssertEqual(try snapshot(store), before)
     }
 }

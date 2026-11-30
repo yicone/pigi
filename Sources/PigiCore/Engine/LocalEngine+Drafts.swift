@@ -12,6 +12,18 @@ public struct GmailDraftResult: Sendable {
     }
 }
 
+/// The drafts.create POST failed ambiguously (5xx or a transport error): Gmail
+/// may or may not have stored the draft, so it is not retried automatically and
+/// no marker is written. Surfaced distinctly so the caller can tell the user to
+/// check the Drafts folder instead of risking a duplicate on retry.
+public struct GmailDraftOutcomeUnknown: LocalizedError {
+    public let underlying: Error
+    public init(underlying: Error) { self.underlying = underlying }
+    public var errorDescription: String? {
+        "草稿请求失败,无法确定草稿是否已在 Gmail 创建。请先检查 Gmail 草稿文件夹,确认不存在后再重试,以免产生重复草稿"
+    }
+}
+
 extension LocalEngine {
     /// UTF-8 plaintext cap for one draft body.
     static let maxDraftBodyBytes = 256 * 1024
@@ -19,9 +31,12 @@ extension LocalEngine {
     /// Creates one remote Gmail draft through `drafts.create`. Engine-level API only:
     /// it is not exposed on the agent socket and there is no send path — the single
     /// remote call is one POST to `drafts`. The `.draft` grant is required, plus
-    /// `.read` when replying to a stored message. Remote or response-parse failures
-    /// throw before any local `agent_drafts` marker is written; the only other local
-    /// mutation is a one-time backfill of the parent row's reply-chain headers.
+    /// `.read` when replying to a stored message. The POST is never retried: a 5xx
+    /// or transport failure leaves the outcome unknown and throws
+    /// `GmailDraftOutcomeUnknown` so the caller can warn before retrying. Remote or
+    /// response-parse failures throw before any local `agent_drafts` marker is
+    /// written; the only other local mutation is a one-time backfill of the parent
+    /// row's reply-chain headers.
     public func createGmailDraft(account: String, replyTo parentMessageID: String? = nil,
                                  to: [String] = [], cc: [String] = [], subject: String? = nil,
                                  text: String) async throws -> GmailDraftResult {
@@ -72,7 +87,14 @@ extension LocalEngine {
             if recipients.isEmpty {
                 let fallback = (parentReplyTo ?? parent["from_email"]?.text)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if let fallback, !fallback.isEmpty { recipients = [fallback] }
+                if let fallback, !fallback.isEmpty {
+                    // A multi-address Reply-To must fail closed, not land in To.
+                    guard Self.isSingleAddress(fallback) else {
+                        throw Failure(code: "invalid_request",
+                                      message: "The stored Reply-To/From is not a single address; pass to explicitly")
+                    }
+                    recipients = [fallback]
+                }
             }
             if finalSubject == nil {
                 let base = parent["subject"]?.text ?? ""
@@ -120,21 +142,65 @@ extension LocalEngine {
         }
         var message: [String: Any] = ["raw": raw]
         if let threadID { message["threadId"] = threadID }
-        let reply = try await session(account).json(requestPath, body: ["message": message])
-        guard let draftID = reply["id"] as? String,
-              let messageID = (reply["message"] as? [String: Any])?["id"] as? String else {
+        let reply: [String: Any]
+        do {
+            reply = try await session(account).json(requestPath, body: ["message": message], retryAmbiguous: false)
+        } catch let error as GmailFailure where (500..<600).contains(error.status) {
+            throw GmailDraftOutcomeUnknown(underlying: error)
+        } catch let error as URLError {
+            throw GmailDraftOutcomeUnknown(underlying: error)
+        }
+        // Blank ids are malformed the same as missing ones: no marker is written.
+        guard let draftID = (reply["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !draftID.isEmpty,
+              let messageID = ((reply["message"] as? [String: Any])?["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !messageID.isEmpty else {
             throw SQLError(message: "Gmail 草稿响应缺少 id")
         }
-        let resultThreadID = (reply["message"] as? [String: Any])?["threadId"] as? String
+        let threadValue = ((reply["message"] as? [String: Any])?["threadId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resultThreadID = threadValue?.isEmpty == false ? threadValue : nil
         try db().run("INSERT OR REPLACE INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
                      [.text(account), .text(draftID), .text(messageID), .opt(resultThreadID), .int(now())])
         return GmailDraftResult(draftID: draftID, messageID: messageID, threadID: resultThreadID)
     }
 
     /// True when `messageID` is the Gmail message id of a draft this API created.
+    /// Every message id Gmail has ever reported for the draft keeps its row, so
+    /// provenance survives Gmail-side edits that replace the id.
     func isAgentDraft(account: String, messageID: String) throws -> Bool {
         try !db().query("SELECT 1 FROM agent_drafts WHERE account=? AND message_id=?",
                         [.text(account), .text(messageID)]).isEmpty
+    }
+
+    /// Re-reads each known remote draft id and records any new message id Gmail
+    /// assigned after an edit, so `isAgentDraft` stays true for old and new ids.
+    /// GETs only — a 404 means the draft was sent or deleted remotely and its
+    /// rows are left untouched; other failures are rethrown (the sync caller
+    /// swallows them so reconcile can never fail a sync).
+    func reconcileAgentDrafts(_ gm: GmailSession, account: String) async throws {
+        let drafts = try db().query("""
+            SELECT draft_id, MAX(created_at) AS recent FROM agent_drafts
+            WHERE account=? GROUP BY draft_id ORDER BY recent DESC LIMIT 100
+            """, [.text(account)]).compactMap { $0["draft_id"]?.text }
+        for draftID in drafts {
+            let reply: [String: Any]
+            do {
+                reply = try await gm.json("drafts/\(draftID)", query: [("format", "minimal")])
+            } catch let error as GmailFailure where error.status == 404 { continue }
+            guard let messageID = ((reply["message"] as? [String: Any])?["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !messageID.isEmpty else { continue }
+            let known = try db().query("SELECT 1 FROM agent_drafts WHERE account=? AND message_id=?",
+                                       [.text(account), .text(messageID)])
+            if !known.isEmpty { continue }
+            let threadValue = ((reply["message"] as? [String: Any])?["threadId"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let threadID = threadValue?.isEmpty == false ? threadValue : nil
+            let priorThread = try db().query("""
+                SELECT thread_id FROM agent_drafts WHERE account=? AND draft_id=? AND thread_id IS NOT NULL LIMIT 1
+                """, [.text(account), .text(draftID)]).first?["thread_id"]?.text
+            try db().run("INSERT OR REPLACE INTO agent_drafts(account,draft_id,message_id,thread_id,created_at) VALUES(?,?,?,?,?)",
+                         [.text(account), .text(draftID), .text(messageID), .opt(threadID ?? priorThread), .int(now())])
+        }
     }
 
     /// One metadata fetch that fills an old row's reply-chain columns, then returns them.
@@ -160,16 +226,31 @@ extension LocalEngine {
         return (chain.messageID, chain.inReplyTo, chain.references, chain.cc, chain.replyTo)
     }
 
-    /// `a@b` or `display name <a@b>`; anything else cannot go on a To/Cc line.
+    /// Exactly one address, either `a@b` or `display name <a@b>`; anything else —
+    /// lists, trailing text, quoted strings, malformed brackets — cannot go on a
+    /// To/Cc line. Quoted display names are rejected rather than parsed.
     static func isSingleAddress(_ value: String) -> Bool {
-        var address = value
-        if let open = value.lastIndex(of: "<"), let close = value.lastIndex(of: ">"), open < close {
-            guard !value[..<open].contains(",") else { return false }
-            address = String(value[value.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.contains(where: \.isNewline) else { return false }
+        func bare(_ address: Substring) -> Bool {
+            guard !address.isEmpty else { return false }
+            for char in address {
+                if char.isWhitespace || char == "," || char == ";" || char == "<" || char == ">" || char == "\"" {
+                    return false
+                }
+                if char.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) { return false }
+            }
+            let parts = address.split(separator: "@", omittingEmptySubsequences: false)
+            return parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty
         }
-        let parts = address.split(separator: "@")
-        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return false }
-        return !address.contains { $0.isWhitespace || $0 == "," || $0 == ";" || $0 == "<" || $0 == ">" || $0 == "\"" }
+        guard text.contains("<") || text.contains(">") else { return bare(Substring(text)) }
+        // Angle form: exactly one '<' and one '>', '>' is the last character and
+        // the display name carries none of <>,;@" — reject rather than parse.
+        guard text.filter({ $0 == "<" }).count == 1, text.filter({ $0 == ">" }).count == 1,
+              text.last == ">", let open = text.firstIndex(of: "<") else { return false }
+        let display = text[..<open]
+        if display.contains(where: { "<>,;@\"".contains($0) }) { return false }
+        return bare(text[text.index(after: open)..<text.index(before: text.endIndex)])
     }
 
     static func bracketedMessageID(_ value: String) -> String {

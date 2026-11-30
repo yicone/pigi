@@ -61,7 +61,8 @@ public actor LocalEngine {
           message_id TEXT, in_reply_to TEXT, references_hdr TEXT, cc TEXT, reply_to TEXT,
           PRIMARY KEY(account, id))
         """,
-        "CREATE TABLE IF NOT EXISTS agent_drafts(account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, draft_id))",
+        agentDraftsTable,
+        agentDraftsIndex,
         "CREATE INDEX IF NOT EXISTS msg_seq ON messages(seq)",
         "CREATE INDEX IF NOT EXISTS msg_date ON messages(account, date)",
         """
@@ -93,35 +94,50 @@ public actor LocalEngine {
     /// Highest `PRAGMA user_version` this build understands.
     static let databaseVersion = 1
 
+    /// `agent_drafts` DDL lives here exactly once so `schema` and the v1
+    /// migration cannot drift. Provenance is keyed by message id because a
+    /// Gmail-side edit replaces it while the draft id stays the same; the
+    /// index keeps draft-id lookups fast for reconcile.
+    static let agentDraftsTable = """
+        CREATE TABLE IF NOT EXISTS agent_drafts(
+          account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL,
+          thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, message_id))
+        """
+    static let agentDraftsIndex = "CREATE INDEX IF NOT EXISTS agent_drafts_draft ON agent_drafts(account, draft_id)"
+
     /// The single prepare/migration contract applied on every mail.db open path
-    /// (`db()` and `AccountConfiguration.open()`): replay `schema`, keep the legacy
-    /// `signature_status`/`migrate` fixups, then run the versioned migration.
+    /// (`db()` and `AccountConfiguration.open()`). A database stamped by a newer
+    /// build is rejected before any write; everything else — schema replay, the
+    /// legacy `signature_status`/`migrate` fixups and the versioned migration —
+    /// commits or rolls back as one transaction.
     static func prepareDatabase(_ store: Store, beforeCommit: (() throws -> Void)? = nil) throws {
-        for statement in Self.schema { try store.run(statement) }
-        if !((try store.query("PRAGMA table_info(messages)")).contains { $0["name"]?.text == "signature_status" }) {
-            try store.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
+        // Read-only first: a newer database must not be modified at all.
+        let opened = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
+        if opened > Self.databaseVersion {
+            throw SQLError(message: "数据库由更新版本创建(\(opened)),请升级后再打开")
         }
-        try Self.migrate(store)
-        let version = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
-        if version > Self.databaseVersion {
-            throw SQLError(message: "数据库由更新版本创建(\(version)),请升级后再打开")
-        }
-        if version >= Self.databaseVersion { return }
         try store.transaction(immediate: true) {
-            // Re-read inside the write transaction: another process may have upgraded first.
+            // Re-read inside the write transaction: another process may have
+            // upgraded first or a newer build may have stamped a higher version.
             let current = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
             if current > Self.databaseVersion {
                 throw SQLError(message: "数据库由更新版本创建(\(current)),请升级后再打开")
             }
+            for statement in Self.schema { try store.run(statement) }
+            if !(try store.query("PRAGMA table_info(messages)")).contains(where: { $0["name"]?.text == "signature_status" }) {
+                try store.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
+            }
+            try Self.migrate(store)
             if current < Self.databaseVersion {
                 let columns = Set(try store.query("PRAGMA table_info(messages)").compactMap { $0["name"]?.text })
                 for name in ["message_id", "in_reply_to", "references_hdr", "cc", "reply_to"] where !columns.contains(name) {
                     try store.run("ALTER TABLE messages ADD COLUMN \(name) TEXT")
                 }
-                try store.run("CREATE TABLE IF NOT EXISTS agent_drafts(account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, draft_id))")
-                try beforeCommit?()
+                try store.run(Self.agentDraftsTable)
+                try store.run(Self.agentDraftsIndex)
                 try store.run("PRAGMA user_version=\(Self.databaseVersion)")
             }
+            try beforeCommit?()
         }
     }
 
@@ -461,6 +477,15 @@ public actor LocalEngine {
             }
         }
         for id in deleted { markDeleted(email, id) }
+        // A Gmail-side draft edit swaps the message id: when this cycle touched
+        // draft activity and the account has markers, reconcile provenance.
+        // Ordinary syncs and reconcile failures never fail the sync.
+        let touchedDraft = added.contains { storedLabels(email, $0).contains("DRAFT") }
+            || deleted.contains { (try? isAgentDraft(account: email, messageID: $0)) == true }
+        if touchedDraft,
+           (try? db().query("SELECT 1 FROM agent_drafts WHERE account=? LIMIT 1", [.text(email)]).isEmpty) == false {
+            try? await reconcileAgentDrafts(gm, account: email)
+        }
         try db().run("UPDATE accounts SET history_id=? WHERE email=?", [.text(newest), .text(email)])
         return true
     }

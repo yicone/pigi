@@ -107,7 +107,10 @@ public actor LocalEngine {
     static let agentDraftsIndex = "CREATE INDEX IF NOT EXISTS agent_drafts_draft ON agent_drafts(account, draft_id)"
 
     /// Per-draft reconcile debt: a marker without a state row counts as pending
-    /// and never checked, which covers databases written before this table existed.
+    /// and never checked, which covers databases written before this table
+    /// existed. `last_checked` is a strictly monotonic per-account logical
+    /// stamp (not wall time); `gone` is informational and plays no role in
+    /// queue ordering.
     static let agentDraftStateTable = """
         CREATE TABLE IF NOT EXISTS agent_draft_state(
           account TEXT NOT NULL, draft_id TEXT NOT NULL,
@@ -461,9 +464,15 @@ public actor LocalEngine {
                 try restart()
             }
             // A reconcile failure keeps the debt pending: the next sync retries
-            // even when the history cursor did not move.
+            // even when the history cursor did not move. Auth expiry is the one
+            // exception — it must reach the auth-error branch below instead of
+            // being swallowed into a generic sync failure.
             if try hasPendingAgentDrafts(account: email) {
-                try? await reconcileAgentDrafts(gm, account: email)
+                do {
+                    try await reconcileAgentDrafts(gm, account: email)
+                } catch let revoked as GmailRevoked {
+                    throw revoked
+                } catch {}
             }
             acct = try account(email) ?? acct
             if (acct["backfill_done"]?.int ?? 0) == 0 {

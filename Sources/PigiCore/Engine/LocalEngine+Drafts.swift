@@ -188,9 +188,10 @@ extension LocalEngine {
     }
 
     /// Re-queues every known draft id of the account for reconcile, including
-    /// gone ones: a remotely 404 draft is re-checked on later draft activity and
-    /// sorts after live drafts so it cannot starve them. Callable inside an open
-    /// store transaction; `gone` and `last_checked` are preserved.
+    /// gone ones: a remotely 404 draft is re-checked on later draft activity.
+    /// Callable inside an open store transaction; `gone` is preserved and
+    /// `last_checked` is kept too, so activity cannot make a draft jump the
+    /// round-robin queue or reset its age.
     func markAgentDraftsPending(account: String) throws {
         // WHERE true keeps SQLite from parsing ON CONFLICT as a join's ON.
         try db().run("""
@@ -202,32 +203,42 @@ extension LocalEngine {
 
     /// Upserts one draft's reconcile state. `gone=nil` leaves the flag alone,
     /// which is what a transient failure wants (rotate to the back, stay pending).
+    /// `last_checked` is a per-account logical clock, not wall time: every
+    /// stamped row moves strictly behind every other row, so a pending draft
+    /// waits at most ceil(pending/limit) passes however the rest of the queue
+    /// fails or gets re-marked. Stamps from older builds (unix seconds) just
+    /// seed the counter, which continues above their max.
     private func setDraftState(account: String, draft draftID: String, pending: Int, gone: Int?) throws {
         if let gone {
             try db().run("""
-                INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked) VALUES(?,?,?,?,?)
+                INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked)
+                VALUES(?,?,?,?,(SELECT COALESCE(MAX(last_checked),0)+1 FROM agent_draft_state WHERE account=?))
                 ON CONFLICT(account,draft_id) DO UPDATE SET pending=excluded.pending,gone=excluded.gone,last_checked=excluded.last_checked
-                """, [.text(account), .text(draftID), .int(pending), .int(gone), .int(now())])
+                """, [.text(account), .text(draftID), .int(pending), .int(gone), .text(account)])
         } else {
             try db().run("""
-                INSERT INTO agent_draft_state(account,draft_id,pending,last_checked) VALUES(?,?,?,?)
+                INSERT INTO agent_draft_state(account,draft_id,pending,last_checked)
+                VALUES(?,?,?,(SELECT COALESCE(MAX(last_checked),0)+1 FROM agent_draft_state WHERE account=?))
                 ON CONFLICT(account,draft_id) DO UPDATE SET pending=excluded.pending,last_checked=excluded.last_checked
-                """, [.text(account), .text(draftID), .int(pending), .int(now())])
+                """, [.text(account), .text(draftID), .int(pending), .text(account)])
         }
     }
 
     /// Re-reads pending remote draft ids and records any new message id Gmail
     /// assigned after an edit, so `isAgentDraft` stays true for old and new ids.
     /// GETs only — a 404 marks the draft gone without deleting marker rows.
-    /// Drafts over `limit` stay pending and are picked up by later passes
-    /// (last-checked ordering rotates the queue), so none starve. The first
-    /// non-auth failure is rethrown after the pass; `GmailRevoked` aborts it.
+    /// The queue is one round-robin over the per-account logical `last_checked`
+    /// stamp (never-checked rows first): every processed draft moves strictly
+    /// behind every unprocessed one, so drafts over `limit` are reached within
+    /// ceil(pending/limit) passes even when others keep failing or being
+    /// re-marked — no draft starves, `gone` or not. The first non-auth failure
+    /// is rethrown after the pass; `GmailRevoked` aborts it.
     func reconcileAgentDrafts(_ gm: GmailSession, account: String, limit: Int = 100) async throws {
         let queue = try db().query("""
             SELECT d.draft_id AS draft_id FROM (SELECT DISTINCT draft_id FROM agent_drafts WHERE account=?) AS d
             LEFT JOIN agent_draft_state s ON s.account=? AND s.draft_id=d.draft_id
             WHERE COALESCE(s.pending,1)=1
-            ORDER BY COALESCE(s.gone,0) ASC, s.last_checked ASC, d.draft_id ASC
+            ORDER BY s.last_checked ASC, d.draft_id ASC
             LIMIT ?
             """, [.text(account), .text(account), .int(limit)]).compactMap { $0["draft_id"]?.text }
         var firstError: Error?

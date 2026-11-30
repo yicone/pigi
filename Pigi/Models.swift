@@ -11,7 +11,7 @@ enum AccountKind: String, CaseIterable, Identifiable {
         switch self {
         case .gmail: "Gmail"
         case .imap: "IMAP"
-        case .proton: "Proton（只读）"
+        case .proton: "Proton（支持已读同步）"
         }
     }
 }

@@ -41,6 +41,7 @@ struct ProtonEventPage: Codable, Sendable {
 }
 
 protocol ProtonSyncRemote: AnyObject, Sendable {
+    func markRead(id: String) async throws
     func latest() async throws -> String
     func labels() async throws -> [ProtonLabel]
     func snapshot(after: String) async throws -> [String]
@@ -177,6 +178,13 @@ final class ProtonSession: ProtonSyncRemote, @unchecked Sendable {
     func events(cursor: String) async throws -> ProtonEventPage {
         struct Params: Encodable { let cursor: String }
         return try await request("events", Params(cursor: cursor))
+    }
+
+    func markRead(id: String) async throws {
+        struct Params: Encodable { let id: String }
+        struct Result: Decodable { let marked_read: Bool }
+        let result: Result = try await request("mark_read", Params(id: id))
+        guard result.marked_read else { throw ProtonHelperError.protocolViolation }
     }
 }
 

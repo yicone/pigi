@@ -57,8 +57,11 @@ public actor LocalEngine {
           account TEXT NOT NULL, id TEXT NOT NULL, thread_id TEXT, date INTEGER, subject TEXT,
           from_name TEXT, from_email TEXT, to_addr TEXT, snippet TEXT, labels TEXT,
           unread INTEGER, starred INTEGER, status TEXT, has_att INTEGER, size INTEGER,
-          signature_status TEXT, html BLOB, seq INTEGER, code TEXT, unsub_kind TEXT, unsub TEXT, PRIMARY KEY(account, id))
+          signature_status TEXT, html BLOB, seq INTEGER, code TEXT, unsub_kind TEXT, unsub TEXT,
+          message_id TEXT, in_reply_to TEXT, references_hdr TEXT, cc TEXT, reply_to TEXT,
+          PRIMARY KEY(account, id))
         """,
+        "CREATE TABLE IF NOT EXISTS agent_drafts(account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, draft_id))",
         "CREATE INDEX IF NOT EXISTS msg_seq ON messages(seq)",
         "CREATE INDEX IF NOT EXISTS msg_date ON messages(account, date)",
         """
@@ -82,13 +85,44 @@ public actor LocalEngine {
         let dir = try AppSupport.pigiDirectory()
         let opened = try Store(path: dir.appendingPathComponent("mail.db").path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dir.appendingPathComponent("mail.db").path)
-        for statement in Self.schema { try opened.run(statement) }
-        if !((try opened.query("PRAGMA table_info(messages)")).contains { $0["name"]?.text == "signature_status" }) {
-            try opened.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
-        }
-        try Self.migrate(opened)
+        try Self.prepareDatabase(opened)
         store = opened
         return opened
+    }
+
+    /// Highest `PRAGMA user_version` this build understands.
+    static let databaseVersion = 1
+
+    /// The single prepare/migration contract applied on every mail.db open path
+    /// (`db()` and `AccountConfiguration.open()`): replay `schema`, keep the legacy
+    /// `signature_status`/`migrate` fixups, then run the versioned migration.
+    static func prepareDatabase(_ store: Store, beforeCommit: (() throws -> Void)? = nil) throws {
+        for statement in Self.schema { try store.run(statement) }
+        if !((try store.query("PRAGMA table_info(messages)")).contains { $0["name"]?.text == "signature_status" }) {
+            try store.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
+        }
+        try Self.migrate(store)
+        let version = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
+        if version > Self.databaseVersion {
+            throw SQLError(message: "数据库由更新版本创建(\(version)),请升级后再打开")
+        }
+        if version >= Self.databaseVersion { return }
+        try store.transaction(immediate: true) {
+            // Re-read inside the write transaction: another process may have upgraded first.
+            let current = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
+            if current > Self.databaseVersion {
+                throw SQLError(message: "数据库由更新版本创建(\(current)),请升级后再打开")
+            }
+            if current < Self.databaseVersion {
+                let columns = Set(try store.query("PRAGMA table_info(messages)").compactMap { $0["name"]?.text })
+                for name in ["message_id", "in_reply_to", "references_hdr", "cc", "reply_to"] where !columns.contains(name) {
+                    try store.run("ALTER TABLE messages ADD COLUMN \(name) TEXT")
+                }
+                try store.run("CREATE TABLE IF NOT EXISTS agent_drafts(account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, draft_id))")
+                try beforeCommit?()
+                try store.run("PRAGMA user_version=\(Self.databaseVersion)")
+            }
+        }
     }
 
     /// Adds `accounts.last_error_kind` to databases created before it existed
@@ -245,6 +279,22 @@ public actor LocalEngine {
         var text: String
         var headers: [String: String]
         var signatureStatus: String? = nil
+        var messageID: String? = nil
+        var inReplyTo: String? = nil
+        var references: String? = nil
+        var cc: String? = nil
+        var replyTo: String? = nil
+    }
+
+    /// Normalizes the reply-chain headers persisted per message. Address headers are
+    /// RFC 2047 decoded; empty and whitespace-only values become NULL.
+    static func replyHeaders(_ headers: [String: String]) -> (messageID: String?, inReplyTo: String?, references: String?, cc: String?, replyTo: String?) {
+        func value(_ name: String, decode: Bool = false) -> String? {
+            guard var text = headers[name]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            if decode { text = MIME.decodeWords(text).trimmingCharacters(in: .whitespacesAndNewlines) }
+            return text.isEmpty ? nil : text
+        }
+        return (value("message-id"), value("in-reply-to"), value("references"), value("cc", decode: true), value("reply-to", decode: true))
     }
 
     func save(_ d: Draft) throws {
@@ -252,6 +302,15 @@ public actor LocalEngine {
         let unsub = Detect.unsubInfo(headers: d.headers, html: d.html)
         let unsubJSON = unsub.flatMap { try? String(decoding: JSONEncoder().encode($0.info), as: UTF8.self) }
         let code = Detect.extractCode(subject: d.subject, text: d.text)
+        // Header keys arrive lowercased from Gmail/IMAP; normalize anyway so any
+        // caller casing persists reply-chain headers through this one place.
+        let lowercased = Dictionary(d.headers.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        let chain = Self.replyHeaders(lowercased)
+        func explicit(_ value: String?, fallback: String?) -> String? {
+            guard let value else { return fallback }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         try s.transaction {
             let existing = try s.query("SELECT rowid FROM messages WHERE account=? AND id=?", [.text(d.account), .text(d.id)]).first
             let seq = try nextSeq()
@@ -261,6 +320,9 @@ public actor LocalEngine {
                 .int(d.labels.contains("STARRED") ? 1 : 0), .text(Self.statusOf(d.labels)),
                 .int(d.attachments.isEmpty ? 0 : 1), .int(d.size), compress(d.html), .int(seq),
                 .opt(code), .opt(unsub?.kind), .opt(unsubJSON), .opt(d.signatureStatus),
+                .opt(explicit(d.messageID, fallback: chain.messageID)), .opt(explicit(d.inReplyTo, fallback: chain.inReplyTo)),
+                .opt(explicit(d.references, fallback: chain.references)), .opt(explicit(d.cc, fallback: chain.cc)),
+                .opt(explicit(d.replyTo, fallback: chain.replyTo)),
             ]
             if let existing {
                 try s.run("DELETE FROM fts WHERE rowid=?", [existing["rowid"] ?? .null])
@@ -268,12 +330,14 @@ public actor LocalEngine {
                           [existing["rowid"] ?? .null, .text(d.subject), .text("\(d.name) \(d.address)"), .text(d.text)])
                 try s.run("""
                     UPDATE messages SET thread_id=?,date=?,subject=?,from_name=?,from_email=?,to_addr=?,snippet=?,labels=?,
-                    unread=?,starred=?,status=?,has_att=?,size=?,html=?,seq=?,code=?,unsub_kind=?,unsub=?,signature_status=? WHERE account=? AND id=?
+                    unread=?,starred=?,status=?,has_att=?,size=?,html=?,seq=?,code=?,unsub_kind=?,unsub=?,signature_status=?,
+                    message_id=?,in_reply_to=?,references_hdr=?,cc=?,reply_to=? WHERE account=? AND id=?
                     """, values + [.text(d.account), .text(d.id)])
             } else {
                 let rowid = try s.run("""
                     INSERT INTO messages(thread_id,date,subject,from_name,from_email,to_addr,snippet,labels,unread,starred,
-                    status,has_att,size,html,seq,code,unsub_kind,unsub,signature_status,account,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    status,has_att,size,html,seq,code,unsub_kind,unsub,signature_status,
+                    message_id,in_reply_to,references_hdr,cc,reply_to,account,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, values + [.text(d.account), .text(d.id)])
                 try s.run("INSERT INTO fts(rowid,subject,sender,body) VALUES(?,?,?,?)",
                           [.int(Int(rowid)), .text(d.subject), .text("\(d.name) \(d.address)"), .text(d.text)])

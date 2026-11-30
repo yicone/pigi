@@ -24,13 +24,17 @@ actor GmailSession {
 
     // Internal seam for credential-free engine regression fixtures.
     typealias Fixture = @Sendable (String, [(String, String)]) async throws -> Data
+    /// Like `Fixture` but also receives the POST body; used when a test must inspect it.
+    typealias BodyFixture = @Sendable (String, [(String, String)], [String: Any]?) async throws -> Data
     private let fixture: Fixture?
+    private let bodyFixture: BodyFixture?
     private let credentials: CredentialStore
     private let refreshToken: (String) async throws -> GmailAuth.Token
-    init(email: String, fixture: Fixture? = nil, credentials: CredentialStore = CredentialStore(),
+    init(email: String, fixture: Fixture? = nil, bodyFixture: BodyFixture? = nil, credentials: CredentialStore = CredentialStore(),
          refreshToken: @escaping (String) async throws -> GmailAuth.Token = GmailAuth.refresh) {
         self.email = email
         self.fixture = fixture
+        self.bodyFixture = bodyFixture
         self.credentials = credentials
         self.refreshToken = refreshToken
     }
@@ -58,6 +62,7 @@ actor GmailSession {
 
     func call(_ path: String, query: [(String, String)] = [], body: [String: Any]? = nil) async throws -> Data {
         if let fixture { return try await fixture(path, query) }
+        if let bodyFixture { return try await bodyFixture(path, query, body) }
         var parts = URLComponents(string: "https://gmail.googleapis.com/gmail/v1/users/me/" + path)!
         if !query.isEmpty { parts.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) } }
         var refreshed = false

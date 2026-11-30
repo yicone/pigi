@@ -57,8 +57,13 @@ public actor LocalEngine {
           account TEXT NOT NULL, id TEXT NOT NULL, thread_id TEXT, date INTEGER, subject TEXT,
           from_name TEXT, from_email TEXT, to_addr TEXT, snippet TEXT, labels TEXT,
           unread INTEGER, starred INTEGER, status TEXT, has_att INTEGER, size INTEGER,
-          signature_status TEXT, html BLOB, seq INTEGER, code TEXT, unsub_kind TEXT, unsub TEXT, PRIMARY KEY(account, id))
+          signature_status TEXT, html BLOB, seq INTEGER, code TEXT, unsub_kind TEXT, unsub TEXT,
+          message_id TEXT, in_reply_to TEXT, references_hdr TEXT, cc TEXT, reply_to TEXT,
+          PRIMARY KEY(account, id))
         """,
+        agentDraftsTable,
+        agentDraftsIndex,
+        agentDraftStateTable,
         "CREATE INDEX IF NOT EXISTS msg_seq ON messages(seq)",
         "CREATE INDEX IF NOT EXISTS msg_date ON messages(account, date)",
         """
@@ -82,13 +87,89 @@ public actor LocalEngine {
         let dir = try AppSupport.pigiDirectory()
         let opened = try Store(path: dir.appendingPathComponent("mail.db").path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dir.appendingPathComponent("mail.db").path)
-        for statement in Self.schema { try opened.run(statement) }
-        if !((try opened.query("PRAGMA table_info(messages)")).contains { $0["name"]?.text == "signature_status" }) {
-            try opened.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
-        }
-        try Self.migrate(opened)
+        try Self.prepareDatabase(opened)
         store = opened
         return opened
+    }
+
+    /// Highest `PRAGMA user_version` this build understands.
+    static let databaseVersion = 1
+
+    /// `agent_drafts` DDL lives here exactly once so `schema` and the v1
+    /// migration cannot drift. Provenance is keyed by message id because a
+    /// Gmail-side edit replaces it while the draft id stays the same; the
+    /// index keeps draft-id lookups fast for reconcile.
+    static let agentDraftsTable = """
+        CREATE TABLE IF NOT EXISTS agent_drafts(
+          account TEXT NOT NULL, draft_id TEXT NOT NULL, message_id TEXT NOT NULL,
+          thread_id TEXT, created_at INTEGER NOT NULL, PRIMARY KEY(account, message_id))
+        """
+    static let agentDraftsIndex = "CREATE INDEX IF NOT EXISTS agent_drafts_draft ON agent_drafts(account, draft_id)"
+
+    /// Per-draft reconcile debt: a marker without a state row counts as pending
+    /// and never checked, which covers databases written before this table
+    /// existed. `last_checked` is a strictly monotonic per-account logical
+    /// stamp (not wall time); `gone` is informational and plays no role in
+    /// queue ordering.
+    static let agentDraftStateTable = """
+        CREATE TABLE IF NOT EXISTS agent_draft_state(
+          account TEXT NOT NULL, draft_id TEXT NOT NULL,
+          pending INTEGER NOT NULL DEFAULT 1, gone INTEGER NOT NULL DEFAULT 0,
+          last_checked INTEGER, PRIMARY KEY(account, draft_id))
+        """
+
+    /// Throws when `agent_drafts` exists with a primary key other than
+    /// (account, message_id). The abandoned (account, draft_id) shape only ever
+    /// lived in unreleased test databases; converting it would guess at
+    /// provenance, so opening stops instead — with zero writes.
+    static func checkAgentDraftsShape(_ store: Store) throws {
+        guard !(try store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_drafts'").isEmpty) else { return }
+        let primary = try store.query("PRAGMA table_info(agent_drafts)")
+            .filter { ($0["pk"]?.int ?? 0) > 0 }
+            .sorted { ($0["pk"]?.int ?? 0) < ($1["pk"]?.int ?? 0) }
+            .compactMap { $0["name"]?.text }
+        if primary != ["account", "message_id"] {
+            throw SQLError(message: "数据库由旧候选版本创建(agent_drafts 结构不兼容),不支持自动迁移,请删除该数据库后重试")
+        }
+    }
+
+    /// The single prepare/migration contract applied on every mail.db open path
+    /// (`db()` and `AccountConfiguration.open()`). A database stamped by a newer
+    /// build or an abandoned candidate shape is rejected before any write;
+    /// everything else — schema replay, the legacy `signature_status`/`migrate`
+    /// fixups and the versioned migration — commits or rolls back as one
+    /// transaction.
+    static func prepareDatabase(_ store: Store, beforeCommit: (() throws -> Void)? = nil) throws {
+        // Read-only first: a newer database must not be modified at all.
+        let opened = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
+        if opened > Self.databaseVersion {
+            throw SQLError(message: "数据库由更新版本创建(\(opened)),请升级后再打开")
+        }
+        try Self.checkAgentDraftsShape(store)
+        try store.transaction(immediate: true) {
+            // Re-read inside the write transaction: another process may have
+            // upgraded first or a newer build may have stamped a higher version.
+            let current = try store.query("PRAGMA user_version").first?["user_version"]?.int ?? 0
+            if current > Self.databaseVersion {
+                throw SQLError(message: "数据库由更新版本创建(\(current)),请升级后再打开")
+            }
+            try Self.checkAgentDraftsShape(store)
+            for statement in Self.schema { try store.run(statement) }
+            if !(try store.query("PRAGMA table_info(messages)")).contains(where: { $0["name"]?.text == "signature_status" }) {
+                try store.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
+            }
+            try Self.migrate(store)
+            if current < Self.databaseVersion {
+                let columns = Set(try store.query("PRAGMA table_info(messages)").compactMap { $0["name"]?.text })
+                for name in ["message_id", "in_reply_to", "references_hdr", "cc", "reply_to"] where !columns.contains(name) {
+                    try store.run("ALTER TABLE messages ADD COLUMN \(name) TEXT")
+                }
+                try store.run(Self.agentDraftsTable)
+                try store.run(Self.agentDraftsIndex)
+                try store.run("PRAGMA user_version=\(Self.databaseVersion)")
+            }
+            try beforeCommit?()
+        }
     }
 
     /// Adds `accounts.last_error_kind` to databases created before it existed
@@ -245,6 +326,22 @@ public actor LocalEngine {
         var text: String
         var headers: [String: String]
         var signatureStatus: String? = nil
+        var messageID: String? = nil
+        var inReplyTo: String? = nil
+        var references: String? = nil
+        var cc: String? = nil
+        var replyTo: String? = nil
+    }
+
+    /// Normalizes the reply-chain headers persisted per message. Address headers are
+    /// RFC 2047 decoded; empty and whitespace-only values become NULL.
+    static func replyHeaders(_ headers: [String: String]) -> (messageID: String?, inReplyTo: String?, references: String?, cc: String?, replyTo: String?) {
+        func value(_ name: String, decode: Bool = false) -> String? {
+            guard var text = headers[name]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            if decode { text = MIME.decodeWords(text).trimmingCharacters(in: .whitespacesAndNewlines) }
+            return text.isEmpty ? nil : text
+        }
+        return (value("message-id"), value("in-reply-to"), value("references"), value("cc", decode: true), value("reply-to", decode: true))
     }
 
     func save(_ d: Draft) throws {
@@ -252,6 +349,15 @@ public actor LocalEngine {
         let unsub = Detect.unsubInfo(headers: d.headers, html: d.html)
         let unsubJSON = unsub.flatMap { try? String(decoding: JSONEncoder().encode($0.info), as: UTF8.self) }
         let code = Detect.extractCode(subject: d.subject, text: d.text)
+        // Header keys arrive lowercased from Gmail/IMAP; normalize anyway so any
+        // caller casing persists reply-chain headers through this one place.
+        let lowercased = Dictionary(d.headers.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
+        let chain = Self.replyHeaders(lowercased)
+        func explicit(_ value: String?, fallback: String?) -> String? {
+            guard let value else { return fallback }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         try s.transaction {
             let existing = try s.query("SELECT rowid FROM messages WHERE account=? AND id=?", [.text(d.account), .text(d.id)]).first
             let seq = try nextSeq()
@@ -261,6 +367,9 @@ public actor LocalEngine {
                 .int(d.labels.contains("STARRED") ? 1 : 0), .text(Self.statusOf(d.labels)),
                 .int(d.attachments.isEmpty ? 0 : 1), .int(d.size), compress(d.html), .int(seq),
                 .opt(code), .opt(unsub?.kind), .opt(unsubJSON), .opt(d.signatureStatus),
+                .opt(explicit(d.messageID, fallback: chain.messageID)), .opt(explicit(d.inReplyTo, fallback: chain.inReplyTo)),
+                .opt(explicit(d.references, fallback: chain.references)), .opt(explicit(d.cc, fallback: chain.cc)),
+                .opt(explicit(d.replyTo, fallback: chain.replyTo)),
             ]
             if let existing {
                 try s.run("DELETE FROM fts WHERE rowid=?", [existing["rowid"] ?? .null])
@@ -268,12 +377,14 @@ public actor LocalEngine {
                           [existing["rowid"] ?? .null, .text(d.subject), .text("\(d.name) \(d.address)"), .text(d.text)])
                 try s.run("""
                     UPDATE messages SET thread_id=?,date=?,subject=?,from_name=?,from_email=?,to_addr=?,snippet=?,labels=?,
-                    unread=?,starred=?,status=?,has_att=?,size=?,html=?,seq=?,code=?,unsub_kind=?,unsub=?,signature_status=? WHERE account=? AND id=?
+                    unread=?,starred=?,status=?,has_att=?,size=?,html=?,seq=?,code=?,unsub_kind=?,unsub=?,signature_status=?,
+                    message_id=?,in_reply_to=?,references_hdr=?,cc=?,reply_to=? WHERE account=? AND id=?
                     """, values + [.text(d.account), .text(d.id)])
             } else {
                 let rowid = try s.run("""
                     INSERT INTO messages(thread_id,date,subject,from_name,from_email,to_addr,snippet,labels,unread,starred,
-                    status,has_att,size,html,seq,code,unsub_kind,unsub,signature_status,account,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    status,has_att,size,html,seq,code,unsub_kind,unsub,signature_status,
+                    message_id,in_reply_to,references_hdr,cc,reply_to,account,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, values + [.text(d.account), .text(d.id)])
                 try s.run("INSERT INTO fts(rowid,subject,sender,body) VALUES(?,?,?,?)",
                           [.int(Int(rowid)), .text(d.subject), .text("\(d.name) \(d.address)"), .text(d.text)])
@@ -340,13 +451,28 @@ public actor LocalEngine {
             guard var acct = try account(email) else { return pollSeconds }
             let s = try db()
             let restart = {
-                try s.run("UPDATE accounts SET history_id=?,page_token=NULL,backfill_done=0 WHERE email=?",
-                          [.opt(profile["historyId"] as? String), .text(email)])
+                try s.transaction {
+                    try s.run("UPDATE accounts SET history_id=?,page_token=NULL,backfill_done=0 WHERE email=?",
+                              [.opt(profile["historyId"] as? String), .text(email)])
+                    // A restart rediscovers drafts from scratch: re-queue all markers.
+                    try self.markAgentDraftsPending(account: email)
+                }
             }
             if acct["history_id"]?.text == nil {
-                _ = try restart()
+                try restart()
             } else if try await !incremental(gm, email, startHistory: acct["history_id"]?.text ?? "") {
-                _ = try restart()
+                try restart()
+            }
+            // A reconcile failure keeps the debt pending: the next sync retries
+            // even when the history cursor did not move. Auth expiry is the one
+            // exception — it must reach the auth-error branch below instead of
+            // being swallowed into a generic sync failure.
+            if try hasPendingAgentDrafts(account: email) {
+                do {
+                    try await reconcileAgentDrafts(gm, account: email)
+                } catch let revoked as GmailRevoked {
+                    throw revoked
+                } catch {}
             }
             acct = try account(email) ?? acct
             if (acct["backfill_done"]?.int ?? 0) == 0 {
@@ -367,6 +493,7 @@ public actor LocalEngine {
 
     func incremental(_ gm: GmailSession, _ email: String, startHistory: String) async throws -> Bool {
         var added = Set<String>(), changed = Set<String>(), deleted = Set<String>()
+        var draftActivity = false
         var token: String?
         var newest = startHistory
         repeat {
@@ -376,11 +503,22 @@ public actor LocalEngine {
             do { reply = try await gm.json("history", query: query) }
             catch let error as GmailFailure where error.status == 404 { return false }
             for h in reply["history"] as? [[String: Any]] ?? [] {
-                for x in h["messagesAdded"] as? [[String: Any]] ?? [] { if let id = (x["message"] as? [String: Any])?["id"] as? String { added.insert(id) } }
-                for key in ["labelsAdded", "labelsRemoved"] {
-                    for x in h[key] as? [[String: Any]] ?? [] { if let id = (x["message"] as? [String: Any])?["id"] as? String { changed.insert(id) } }
+                for x in h["messagesAdded"] as? [[String: Any]] ?? [] {
+                    guard let message = x["message"] as? [String: Any], let id = message["id"] as? String else { continue }
+                    added.insert(id)
+                    if (message["labelIds"] as? [String] ?? []).contains("DRAFT") { draftActivity = true }
                 }
-                for x in h["messagesDeleted"] as? [[String: Any]] ?? [] { if let id = (x["message"] as? [String: Any])?["id"] as? String { deleted.insert(id) } }
+                for key in ["labelsAdded", "labelsRemoved"] {
+                    for x in h[key] as? [[String: Any]] ?? [] {
+                        if let id = (x["message"] as? [String: Any])?["id"] as? String { changed.insert(id) }
+                        if (x["labelIds"] as? [String] ?? []).contains("DRAFT") { draftActivity = true }
+                    }
+                }
+                for x in h["messagesDeleted"] as? [[String: Any]] ?? [] {
+                    guard let id = (x["message"] as? [String: Any])?["id"] as? String else { continue }
+                    deleted.insert(id)
+                    if (try? isAgentDraft(account: email, messageID: id)) == true { draftActivity = true }
+                }
             }
             newest = reply["historyId"] as? String ?? newest
             token = reply["nextPageToken"] as? String
@@ -397,7 +535,15 @@ public actor LocalEngine {
             }
         }
         for id in deleted { markDeleted(email, id) }
-        try db().run("UPDATE accounts SET history_id=? WHERE email=?", [.text(newest), .text(email)])
+        if !draftActivity, added.contains(where: { storedLabels(email, $0).contains("DRAFT") }) {
+            draftActivity = true
+        }
+        // Draft activity re-queues every known marker for reconcile; the mark and
+        // the cursor write commit or roll back together so a failure retries later.
+        try db().transaction {
+            if draftActivity { try markAgentDraftsPending(account: email) }
+            try db().run("UPDATE accounts SET history_id=? WHERE email=?", [.text(newest), .text(email)])
+        }
         return true
     }
 

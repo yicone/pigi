@@ -12,8 +12,8 @@ public struct AccountConfiguration {
         let location = try path ?? AppSupport.pigiDirectory().appendingPathComponent("mail.db").path
         if location != ":memory:" { try AppSupport.assertNotRealUserData(URL(fileURLWithPath: location)) }
         let store = try Store(path: location)
-        // Use the same schema as the engine; never replace existing rows.
-        for sql in LocalEngine.schema { try store.run(sql) }
+        // Same schema and migrations as the engine; never replace existing rows.
+        try LocalEngine.prepareDatabase(store)
         try store.run("CREATE TABLE IF NOT EXISTS account_config(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         return store
     }

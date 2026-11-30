@@ -24,15 +24,22 @@ actor GmailSession {
 
     // Internal seam for credential-free engine regression fixtures.
     typealias Fixture = @Sendable (String, [(String, String)]) async throws -> Data
+    /// Like `Fixture` but also receives the POST body; used when a test must inspect it.
+    typealias BodyFixture = @Sendable (String, [(String, String)], [String: Any]?) async throws -> Data
     private let fixture: Fixture?
+    private let bodyFixture: BodyFixture?
     private let credentials: CredentialStore
     private let refreshToken: (String) async throws -> GmailAuth.Token
-    init(email: String, fixture: Fixture? = nil, credentials: CredentialStore = CredentialStore(),
-         refreshToken: @escaping (String) async throws -> GmailAuth.Token = GmailAuth.refresh) {
+    private let urlSession: URLSession
+    init(email: String, fixture: Fixture? = nil, bodyFixture: BodyFixture? = nil, credentials: CredentialStore = CredentialStore(),
+         refreshToken: @escaping (String) async throws -> GmailAuth.Token = GmailAuth.refresh,
+         urlSession: URLSession = .shared) {
         self.email = email
         self.fixture = fixture
+        self.bodyFixture = bodyFixture
         self.credentials = credentials
         self.refreshToken = refreshToken
+        self.urlSession = urlSession
     }
 
     private func token(force: Bool = false) async throws -> String {
@@ -56,8 +63,16 @@ actor GmailSession {
         if at > now { try? await Task.sleep(for: .seconds(at.timeIntervalSince(now))) }
     }
 
-    func call(_ path: String, query: [(String, String)] = [], body: [String: Any]? = nil) async throws -> Data {
+    /// `retryAmbiguous` controls whether responses that leave the server-side
+    /// outcome unknown — a 5xx status or a transport failure — are retried.
+    /// It must be false for requests that create resources (drafts.create): a
+    /// retried POST could silently duplicate what the first attempt already
+    /// stored. Rejected requests (401 token refresh, quota/rate-limit) are
+    /// always safe to retry because nothing was processed server-side.
+    func call(_ path: String, query: [(String, String)] = [], body: [String: Any]? = nil,
+              retryAmbiguous: Bool = true) async throws -> Data {
         if let fixture { return try await fixture(path, query) }
+        if let bodyFixture { return try await bodyFixture(path, query, body) }
         var parts = URLComponents(string: "https://gmail.googleapis.com/gmail/v1/users/me/" + path)!
         if !query.isEmpty { parts.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) } }
         var refreshed = false
@@ -71,7 +86,7 @@ actor GmailSession {
                 request.httpBody = try JSONSerialization.data(withJSONObject: body)
             }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await urlSession.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if (200..<300).contains(status) { return data }
                 let detail = String(decoding: data, as: UTF8.self)
@@ -81,18 +96,25 @@ actor GmailSession {
                     continue
                 }
                 let quota = (status == 429 || status == 403) && ["quota", "rate limit", "ratelimit"].contains { detail.lowercased().contains($0) }
-                guard quota || [500, 502, 503, 504].contains(status), attempt < 5 else { throw GmailFailure(status: status, detail: detail) }
+                if quota, attempt < 5 {
+                    let retry = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+                    try await Task.sleep(for: .seconds(retry ?? 65))
+                    continue
+                }
+                if !retryAmbiguous { throw GmailFailure(status: status, detail: detail) }
+                guard [500, 502, 503, 504].contains(status), attempt < 5 else { throw GmailFailure(status: status, detail: detail) }
                 let retry = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
-                try await Task.sleep(for: .seconds(retry ?? (quota ? 65 : min(pow(2, Double(attempt)), 60))))
-            } catch let error as URLError where attempt < 5 && error.code != .cancelled {
+                try await Task.sleep(for: .seconds(retry ?? min(pow(2, Double(attempt)), 60)))
+            } catch let error as URLError where retryAmbiguous && attempt < 5 && error.code != .cancelled {
                 try await Task.sleep(for: .seconds(min(pow(2, Double(attempt)), 30)))
             }
         }
         throw GmailFailure(status: 0, detail: "请求多次失败")
     }
 
-    func json(_ path: String, query: [(String, String)] = [], body: [String: Any]? = nil) async throws -> [String: Any] {
-        let data = try await call(path, query: query, body: body)
+    func json(_ path: String, query: [(String, String)] = [], body: [String: Any]? = nil,
+              retryAmbiguous: Bool = true) async throws -> [String: Any] {
+        let data = try await call(path, query: query, body: body, retryAmbiguous: retryAmbiguous)
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 }

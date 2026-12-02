@@ -16,7 +16,7 @@ private extension LocalEngine {
     }
 }
 
-final class TranslationPrivacyTests: XCTestCase {
+final class TranslationPrivacyTests: IsolatedPreferencesTestCase {
     private let value = CachedTranslation(subject: "主题", body: "正文")
     private func key(account: String = "a@example.invalid", mail: String = "same", hash: String = "body1",
                      model: String = "m", prompt: Int = 1, language: String = "zh-Hans") -> TranslationCacheKey {
@@ -188,7 +188,7 @@ final class TranslationPrivacyTests: XCTestCase {
         let bad = SQLiteTranslationCache(path: "/nonexistent-" + UUID().uuidString + "/translations.db")
         try await engine.seedTranslationDeletion(cache: bad)
         // Fails at cache cleanup before touching the real keychain or deleting the account.
-        do { try await engine.deleteAccount("a@example.invalid"); XCTFail("ignored storage failure") }
+        do { try await engine.deleteAccount("a@example.invalid", privacy: privacy); XCTFail("ignored storage failure") }
         catch is SQLError {} catch { XCTFail("unexpected failure: \(error)") }
         let stillRetained = try await engine.translationFixtureAccountExists()
         XCTAssertTrue(stillRetained)

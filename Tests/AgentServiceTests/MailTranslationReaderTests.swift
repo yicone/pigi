@@ -2,7 +2,7 @@ import XCTest
 @testable import PigiCore
 
 @MainActor
-final class MailTranslationReaderTests: XCTestCase {
+final class MailTranslationReaderTests: IsolatedPreferencesTestCase {
     private let account = "a@example.invalid"
     private let mailID = "one"
 
@@ -12,7 +12,9 @@ final class MailTranslationReaderTests: XCTestCase {
         let defaults = UserDefaults(suiteName: "pigi-reader-tests.\(UUID().uuidString)")!
         let store = TranslationConfigStore(defaults: defaults)
         store.save(TranslationConfig(enabled: enabled, baseURL: baseURL, model: model))
-        return (MailTranslationReader(store: store, keyStore: ReaderKeyStore(key: key), translate: recorder.action), store, recorder)
+        let privacy = TranslationPrivacySettings(defaults: defaults)
+        return (MailTranslationReader(store: store, keyStore: ReaderKeyStore(key: key),
+                                      privacy: privacy, translate: recorder.action), store, recorder)
     }
 
     private func policyFixture() -> (MailTranslationReader, TranslationConfigStore, TranslationPrivacySettings, TranslateRecorder) {

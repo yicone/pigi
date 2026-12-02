@@ -5,7 +5,7 @@ import XCTest
 /// `bodyFixture` — nothing here can reach real Gmail, the real keychain or a real
 /// mail.db. Every assertion group ends by proving no path ever contained "send"
 /// and every POST went to exactly "drafts".
-final class DraftTests: XCTestCase {
+final class DraftTests: IsolatedPreferencesTestCase {
     private let account = "me@example.test"
 
     final class GmailTransport: @unchecked Sendable {

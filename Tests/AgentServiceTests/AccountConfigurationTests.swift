@@ -1,7 +1,7 @@
 import XCTest
 @testable import PigiCore
 
-final class AccountConfigurationTests: XCTestCase {
+final class AccountConfigurationTests: IsolatedPreferencesTestCase {
     private var directory: URL!
     private var defaults: UserDefaults!
     private var suite: String!

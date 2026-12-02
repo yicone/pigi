@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import SwiftUI
 
@@ -125,12 +126,45 @@ private let fixtureMails: [Mail] = (0..<24).map { index in
                     labels: account == proton ? ["INBOX"] : nil)
 }
 
+// Records the disposable suite so every exit path (success, fail, watchdog)
+// can drop its cfprefsd-backed plist again. The real one.yic.pigi domain is
+// only ever read for the before/after fingerprint.
+private enum IsolatedPreferences {
+    static var suite: String?
+    static var defaults: UserDefaults?
+    static func install(suite: String, defaults: UserDefaults) {
+        self.suite = suite
+        self.defaults = defaults
+    }
+    static func cleanup() {
+        guard let suite, let defaults else { return }
+        defaults.removePersistentDomain(forName: suite)
+        self.suite = nil
+        self.defaults = nil
+    }
+}
+
+private func realTranslationPrefsFingerprint() -> String {
+    let real = UserDefaults(suiteName: "one.yic.pigi")
+    var raw = Data()
+    var found = false
+    for key in ["translation.config", "translation.privacy.v1"] {
+        if let value = real?.data(forKey: key) {
+            found = true
+            raw.append(value)
+        }
+    }
+    guard found else { return "absent" }
+    return SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+}
+
 @main
 @MainActor
 struct ListTranslationWindowRegression {
     static func main() {
         let evidence = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
+            IsolatedPreferences.cleanup()
             fputs("FAIL: list translation window harness timed out\n", stderr)
             _exit(124)
         }
@@ -139,6 +173,7 @@ struct ListTranslationWindowRegression {
         Task { @MainActor in
             do { try await run(evidence: evidence) }
             catch {
+                IsolatedPreferences.cleanup()
                 fputs("FAIL: \(error)\n", stderr)
                 _exit(1)
             }
@@ -147,6 +182,15 @@ struct ListTranslationWindowRegression {
     }
 
     private static func run(evidence: URL) async throws {
+        let fingerprintBefore = realTranslationPrefsFingerprint()
+        let suite = "pigi-tests.list-translation-window.\(UUID().uuidString)"
+        guard let isolated = UserDefaults(suiteName: suite) else {
+            fail("could not create the isolated preference suite")
+        }
+        isolated.removePersistentDomain(forName: suite)
+        IsolatedPreferences.install(suite: suite, defaults: isolated)
+        CorePreferences.defaults = isolated
+        precondition(CorePreferences.defaults === isolated)
         let config = TranslationConfig(enabled: true, baseURL: "https://translate.example.invalid/v1",
                                        model: "fixture-model", systemPrompt: "fixture prompt")
         UserDefaults.standard.setVolatileDomain([
@@ -161,11 +205,14 @@ struct ListTranslationWindowRegression {
             "sidebarWidthV4": 147,
             "sidebarCollapsed": false,
         ], forName: UserDefaults.argumentDomain)
-        TranslationConfigStore().save(config)
+        TranslationConfigStore(defaults: isolated).save(config)
         let privacy = TranslationPrivacySettings.shared
         privacy.removeAccount(proton)
         privacy.grantServiceConsent(endpoint: config.baseURL)
         privacy.setEnabled(true, accountID: allowed, isProton: false)
+        guard isolated.data(forKey: "translation.privacy.v1") != nil else {
+            fail("privacy writes did not land in the isolated preference suite")
+        }
 
         let translator = HoldingTranslator()
         let cache = SQLiteTranslationCache(path: ":memory:")
@@ -422,6 +469,11 @@ struct ListTranslationWindowRegression {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(log).write(to: evidence.appendingPathComponent("requests.json"))
         print("PASS: window harness keychain reads 0, evidence \(evidence.path)")
+        guard realTranslationPrefsFingerprint() == fingerprintBefore else {
+            fail("real one.yic.pigi translation prefs changed")
+        }
+        print("PASS: real one.yic.pigi translation preferences unchanged")
+        IsolatedPreferences.cleanup()
         window.orderOut(nil)
         exit(0)
     }
@@ -811,5 +863,6 @@ private func wait(_ label: String, timeout: TimeInterval = 3, _ ready: () -> Boo
 
 private func fail(_ message: String) -> Never {
     fputs("FAIL: \(message)\n", stderr)
+    IsolatedPreferences.cleanup()
     _exit(1)
 }

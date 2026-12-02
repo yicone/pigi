@@ -2,7 +2,7 @@ import XCTest
 @testable import PigiCore
 
 @MainActor
-final class ListBatchTranslationTests: XCTestCase {
+final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
     private let chinese = "这是一封中文邮件，请查看附件并回复，谢谢。"
 
     func testVisibleBoundaryDropsOffscreenAndRowsOutsideTheCurrentList() {

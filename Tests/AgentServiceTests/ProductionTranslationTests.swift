@@ -124,7 +124,7 @@ private final class ProductionFixture {
     }
 }
 
-final class ProductionTranslationTests: XCTestCase {
+final class ProductionTranslationTests: IsolatedPreferencesTestCase {
     @MainActor
     func testEmptyVisibleContentDoesNotSendOrWriteCache() async throws {
         let fixture = try await ProductionFixture()

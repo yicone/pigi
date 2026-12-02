@@ -9,7 +9,7 @@ final class MailTranslationReaderTests: IsolatedPreferencesTestCase {
     private func fixture(enabled: Bool = true, key: String? = "fixture-key", baseURL: String = "https://translation.test/v1",
                          model: String = "fixture-model", recorder: TranslateRecorder = TranslateRecorder())
         -> (MailTranslationReader, TranslationConfigStore, TranslateRecorder) {
-        let defaults = UserDefaults(suiteName: "pigi-reader-tests.\(UUID().uuidString)")!
+        let defaults = makeDefaults(prefix: "pigi-reader-tests")
         let store = TranslationConfigStore(defaults: defaults)
         store.save(TranslationConfig(enabled: enabled, baseURL: baseURL, model: model))
         let privacy = TranslationPrivacySettings(defaults: defaults)
@@ -19,7 +19,7 @@ final class MailTranslationReaderTests: IsolatedPreferencesTestCase {
 
     private func policyFixture() -> (MailTranslationReader, TranslationConfigStore, TranslationPrivacySettings, TranslateRecorder) {
         let (_, store, recorder) = fixture()
-        let defaults = UserDefaults(suiteName: "pigi-reader-privacy.\(UUID().uuidString)")!
+        let defaults = makeDefaults(prefix: "pigi-reader-privacy")
         let privacy = TranslationPrivacySettings(defaults: defaults)
         let reader = MailTranslationReader(store: store, keyStore: ReaderKeyStore(key: "fixture-key"),
                                            privacy: privacy, translate: recorder.action)

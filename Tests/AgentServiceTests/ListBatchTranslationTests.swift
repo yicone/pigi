@@ -340,9 +340,7 @@ final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
     }
 
     func testDefaultOffAndMissingConsentSkipWithoutGranting() async throws {
-        let suite = "list-translation-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = makeDefaults(prefix: "list-translation")
         let privacy = TranslationPrivacySettings(defaults: defaults)
         let endpoint = "https://translate.example.invalid/v1"
         let open = "open@example.invalid"

@@ -291,7 +291,7 @@ final class TranslationClientTests: IsolatedPreferencesTestCase {
     }
 
     func testConfigStoreDefaultsRoundtripAndClamp() throws {
-        let defaults = UserDefaults(suiteName: "pigi-tests.\(UUID().uuidString)")!
+        let defaults = makeDefaults(prefix: "pigi-tests")
         let store = TranslationConfigStore(defaults: defaults)
 
         let loaded = store.load()

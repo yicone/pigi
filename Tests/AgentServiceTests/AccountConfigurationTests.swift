@@ -4,7 +4,6 @@ import XCTest
 final class AccountConfigurationTests: IsolatedPreferencesTestCase {
     private var directory: URL!
     private var defaults: UserDefaults!
-    private var suite: String!
     private var path: String { directory.appendingPathComponent("Library/Application Support/pigi/mail.db").path }
     private var config: AccountConfiguration { AccountConfiguration(path: path) }
 
@@ -12,11 +11,9 @@ final class AccountConfigurationTests: IsolatedPreferencesTestCase {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true)
-        suite = "pigi.config.tests." + UUID().uuidString
-        defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults = makeDefaults(prefix: "pigi.config.tests")
     }
     override func tearDownWithError() throws {
-        defaults.removePersistentDomain(forName: suite)
         try FileManager.default.removeItem(at: directory)
     }
 
@@ -140,8 +137,7 @@ final class AccountConfigurationTests: IsolatedPreferencesTestCase {
         XCTAssertNil(secrets["gmail-refresh-legacy@example.test"])
         let engine = LocalEngine(credentials: credentials)
         try await engine.installConfigurationFixture(path: path)
-        let privacySuite = suite!
-        let privacy = await MainActor.run { TranslationPrivacySettings(defaults: UserDefaults(suiteName: privacySuite)!) }
+        let privacy = await deletionPrivacy()
         try await engine.deleteAccount("legacy@example.test", privacy: privacy)
         let restarted = AccountConfiguration(path: path)
         try restarted.migrateLegacy(defaults: defaults)
@@ -281,8 +277,8 @@ final class AccountConfigurationTests: IsolatedPreferencesTestCase {
     }
 
     private func deletionPrivacy() async -> TranslationPrivacySettings {
-        let privacySuite = suite!
-        return await MainActor.run { TranslationPrivacySettings(defaults: UserDefaults(suiteName: privacySuite)!) }
+        let suite = makeSuiteName(prefix: "pigi.config.tests")
+        return await MainActor.run { TranslationPrivacySettings(defaults: UserDefaults(suiteName: suite)!) }
     }
 
     private func assertDeletionRetryRecordsRetained() throws {

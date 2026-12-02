@@ -103,14 +103,20 @@ private final class ProductionFixture {
         defaults = UserDefaults(suiteName: suite)!
         configStore = TranslationConfigStore(defaults: defaults)
         privacy = TranslationPrivacySettings(defaults: defaults)
-        configStore.save(TranslationConfig(enabled: true, baseURL: "https://provider-a.example.invalid/v1", model: "same-model",
-            systemPrompt: "Translate faithfully."))
-        privacy.setEnabled(true, accountID: "mail@example.invalid", isProton: false)
-        privacy.grantServiceConsent(endpoint: configStore.load().baseURL)
-        savedState = await engine.saveProductionState()
-        try await engine.seedProductionMail(cache: cache, html: html, body: body)
-        await engine.installProductionDependencies(TranslationDependencies(configStore: configStore,
-            keyStore: ProductionKeyStore(), transport: transport, privacy: privacy))
+        do {
+            configStore.save(TranslationConfig(enabled: true, baseURL: "https://provider-a.example.invalid/v1", model: "same-model",
+                systemPrompt: "Translate faithfully."))
+            privacy.setEnabled(true, accountID: "mail@example.invalid", isProton: false)
+            privacy.grantServiceConsent(endpoint: configStore.load().baseURL)
+            savedState = await engine.saveProductionState()
+            try await engine.seedProductionMail(cache: cache, html: html, body: body)
+            await engine.installProductionDependencies(TranslationDependencies(configStore: configStore,
+                keyStore: ProductionKeyStore(), transport: transport, privacy: privacy))
+        } catch {
+            if let savedState { await engine.restoreProductionState(savedState) }
+            defaults.removePersistentDomain(forName: suite)
+            throw error
+        }
     }
 
     func cleanup() async {

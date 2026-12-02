@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import Darwin
 import SwiftUI
 
@@ -144,26 +143,18 @@ private enum IsolatedPreferences {
     }
 }
 
-private func realTranslationPrefsFingerprint() -> String {
-    let real = UserDefaults(suiteName: "one.yic.pigi")
-    var raw = Data()
-    var found = false
-    for key in ["translation.config", "translation.privacy.v1"] {
-        if let value = real?.data(forKey: key) {
-            found = true
-            raw.append(value)
-        }
-    }
-    guard found else { return "absent" }
-    return SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
-}
+private struct InjectedFault: Error {}
 
 @main
 @MainActor
 struct ListTranslationWindowRegression {
+    private static var signalSources: [DispatchSourceSignal] = []
+
     static func main() {
         let evidence = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
+        installSignalHandlers()
+        let watchdogSeconds = Double(ProcessInfo.processInfo.environment["PIGI_WINDOW_WATCHDOG_SECONDS"] ?? "") ?? 90
+        DispatchQueue.global().asyncAfter(deadline: .now() + watchdogSeconds) {
             IsolatedPreferences.cleanup()
             fputs("FAIL: list translation window harness timed out\n", stderr)
             _exit(124)
@@ -181,11 +172,31 @@ struct ListTranslationWindowRegression {
         app.run()
     }
 
+    private static func installSignalHandlers() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            source.setEventHandler {
+                IsolatedPreferences.cleanup()
+                _exit(128 + sig)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
     private static func run(evidence: URL) async throws {
-        let fingerprintBefore = realTranslationPrefsFingerprint()
-        let suite = "pigi-tests.list-translation-window.\(UUID().uuidString)"
-        guard let isolated = UserDefaults(suiteName: suite) else {
-            fail("could not create the isolated preference suite")
+        let fingerprintBefore: RealPreferencesFingerprint
+        do {
+            fingerprintBefore = try RealPreferencesFingerprint.read()
+        } catch {
+            fail("cannot read real one.yic.pigi translation preferences")
+        }
+        let suite = ProcessInfo.processInfo.environment["PIGI_TEST_SUITE"]
+            ?? "pigi-tests.list-translation-window.\(UUID().uuidString)"
+        guard suite.hasPrefix("pigi-tests.list-translation-window."),
+              let isolated = UserDefaults(suiteName: suite) else {
+            fail("PIGI_TEST_SUITE is not a usable pigi-tests.list-translation-window.* domain")
         }
         isolated.removePersistentDomain(forName: suite)
         IsolatedPreferences.install(suite: suite, defaults: isolated)
@@ -213,6 +224,7 @@ struct ListTranslationWindowRegression {
         guard isolated.data(forKey: "translation.privacy.v1") != nil else {
             fail("privacy writes did not land in the isolated preference suite")
         }
+        try await injectFaultIfRequested()
 
         let translator = HoldingTranslator()
         let cache = SQLiteTranslationCache(path: ":memory:")
@@ -469,13 +481,41 @@ struct ListTranslationWindowRegression {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(log).write(to: evidence.appendingPathComponent("requests.json"))
         print("PASS: window harness keychain reads 0, evidence \(evidence.path)")
-        guard realTranslationPrefsFingerprint() == fingerprintBefore else {
+        guard let fingerprintAfter = try? RealPreferencesFingerprint.read(),
+              fingerprintAfter == fingerprintBefore else {
             fail("real one.yic.pigi translation prefs changed")
         }
         print("PASS: real one.yic.pigi translation preferences unchanged")
         IsolatedPreferences.cleanup()
         window.orderOut(nil)
         exit(0)
+    }
+
+    // Acceptance-evidence only: PIGI_WINDOW_FAULT exercises every cleanup path
+    // while the disposable suite is populated.
+    private static func injectFaultIfRequested() async throws {
+        guard let fault = ProcessInfo.processInfo.environment["PIGI_WINDOW_FAULT"],
+              !fault.isEmpty else { return }
+        switch fault {
+        case "throw":
+            throw InjectedFault()
+        case "fail":
+            fail("injected fault")
+        case "watchdog":
+            try await Task.sleep(for: .seconds(600))
+        case "sigterm":
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .seconds(30))
+            fail("injected SIGTERM was not handled")
+        case "sigint":
+            kill(getpid(), SIGINT)
+            try await Task.sleep(for: .seconds(30))
+            fail("injected SIGINT was not handled")
+        case "sigkill":
+            kill(getpid(), SIGKILL)
+        default:
+            fail("unknown PIGI_WINDOW_FAULT")
+        }
     }
 }
 

@@ -1,13 +1,11 @@
 import XCTest
 @testable import PigiCore
 
-final class CredentialPersistenceTests: XCTestCase {
+final class CredentialPersistenceTests: IsolatedPreferencesTestCase {
     private let email = "synthetic@example.test"
 
     func testGmailFailedWriteDoesNotRegisterOrReplaceAccount() throws {
-        let suite = "pigi.credential-tests." + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = makeDefaults(prefix: "pigi.credential-tests")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

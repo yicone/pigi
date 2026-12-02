@@ -75,26 +75,11 @@ _isolate_support_run() (
   exit "$status"
 )
 
-# Read-only fingerprint of a preference domain through cfprefsd: one SHA-256
-# line over the raw bytes of the two translation keys, or "absent" when neither
-# exists. Never prints stored values. Reads are allowed inside the sandbox
-# profile; only the protected write paths are denied.
+# Read-only fingerprint of a preference domain through cfprefsd. Fails closed:
+# a nonzero exit means the domain could not be read — never treat it as equal.
+# Reads are allowed inside the sandbox profile; only protected writes denied.
 isolate_support_real_prefs_fingerprint() {
-  { /usr/bin/defaults export "${1:-one.yic.pigi}" - 2>/dev/null || true; } | python3 -c '
-import hashlib, plistlib, sys
-try:
-    domain = plistlib.loads(sys.stdin.buffer.read())
-except Exception:
-    domain = None
-if not domain:
-    print("absent")
-    raise SystemExit(0)
-parts = []
-for key in ("translation.config", "translation.privacy.v1"):
-    value = domain.get(key)
-    parts.append(value if isinstance(value, bytes) else b"absent")
-print(hashlib.sha256(b"\x00".join(parts)).hexdigest())
-'
+  python3 "$(dirname "${BASH_SOURCE[0]}")/real_prefs_fingerprint.py" "${1:-one.yic.pigi}"
 }
 
 # Also usable as a command wrapper, e.g.:

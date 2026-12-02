@@ -365,9 +365,8 @@ final class DraftTests: IsolatedPreferencesTestCase {
             try await engine.run("INSERT INTO agent_draft_state(account,draft_id,pending,gone,last_checked) VALUES(?,?,0,1,1)",
                                  [.text(account), .text("d-\(account)")])
         }
-        let privacy = await MainActor.run {
-            TranslationPrivacySettings(defaults: UserDefaults(suiteName: "pigi.draft.tests.\(UUID().uuidString)")!)
-        }
+        let suite = makeSuiteName(prefix: "pigi.draft.tests")
+        let privacy = await MainActor.run { TranslationPrivacySettings(defaults: UserDefaults(suiteName: suite)!) }
         try await engine.deleteAccount("a@example.test", privacy: privacy)
         let rows = try await markers(engine)
         XCTAssertEqual(rows.count, 1)

@@ -170,9 +170,7 @@ final class TranslationPrivacyTests: IsolatedPreferencesTestCase {
         let cache = SQLiteTranslationCache(path: ":memory:")
         let engine = LocalEngine()
         try await engine.seedTranslationDeletion(cache: cache)
-        let suite = "translation-tests-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = makeDefaults(prefix: "translation-tests")
         let privacy = TranslationPrivacySettings(defaults: defaults)
         privacy.setEnabled(true, accountID: "a@example.invalid", isProton: true, confirmingProtonConsent: true)
         let ticket = try await cache.begin(key())
@@ -216,9 +214,7 @@ final class TranslationPrivacyTests: IsolatedPreferencesTestCase {
 
     @MainActor
     func testPolicyConsentPersistenceAndAccountRemoval() throws {
-        let suite = "translation-tests-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = makeDefaults(prefix: "translation-tests")
         let settings = TranslationPrivacySettings(defaults: defaults)
         let account = "test@example.invalid"
         let endpoint = "https://api.example.invalid/v1"

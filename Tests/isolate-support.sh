@@ -82,6 +82,26 @@ isolate_support_real_prefs_fingerprint() {
   python3 "$(dirname "${BASH_SOURCE[0]}")/real_prefs_fingerprint.py" "${1:-one.yic.pigi}"
 }
 
+# 0 = domain absent or has no keys, 1 = keys remain, 2 = cannot determine.
+# A strict read failure is never reported as empty.
+isolate_support_domain_empty() {
+  python3 - "$1" <<'PY'
+import plistlib, subprocess, sys
+try:
+    proc = subprocess.run(["/usr/bin/defaults", "export", sys.argv[1], "-"],
+                          capture_output=True, timeout=15)
+except (OSError, subprocess.TimeoutExpired):
+    sys.exit(2)
+if proc.returncode != 0 or not proc.stdout:
+    sys.exit(2)
+try:
+    domain = plistlib.loads(proc.stdout)
+except Exception:
+    sys.exit(2)
+sys.exit(0 if isinstance(domain, dict) and not domain else 1)
+PY
+}
+
 # Also usable as a command wrapper, e.g.:
 # bash Tests/isolate-support.sh swift test --disable-sandbox -Xswiftc -disable-sandbox
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

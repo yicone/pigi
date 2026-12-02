@@ -8,7 +8,7 @@ import XCTest
 /// domain did not change across each test; and removes every suite the test
 /// registered through makeDefaults(prefix:).
 class IsolatedPreferencesTestCase: XCTestCase {
-    private static let sharedSuite = "pigi-tests.xctest.\(UUID().uuidString)"
+    static let sharedSuite = "pigi-tests.xctest.\(UUID().uuidString)"
     private static let installIsolatedDefaults: Void = {
         let defaults = UserDefaults(suiteName: sharedSuite)!
         defaults.removePersistentDomain(forName: sharedSuite)

@@ -511,6 +511,10 @@ struct ListTranslationWindowRegression {
             kill(getpid(), SIGINT)
             try await Task.sleep(for: .seconds(30))
             fail("injected SIGINT was not handled")
+        case "sighup":
+            kill(getpid(), SIGHUP)
+            try await Task.sleep(for: .seconds(30))
+            fail("injected SIGHUP was not handled")
         case "sigkill":
             kill(getpid(), SIGKILL)
         default:

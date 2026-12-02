@@ -50,7 +50,7 @@ private struct ProductionKeyStore: KeyStore {
     func setAPIKey(_ value: String) -> Bool { false }
 }
 
-private actor ProductionTransport: HTTPTransport {
+actor ProductionTransport: HTTPTransport {
     private var requests: [URLRequest] = []
     private var malformed = false
     private var markerSuffixes: [Int: String] = [:]
@@ -88,8 +88,10 @@ private actor ProductionTransport: HTTPTransport {
     }
 }
 
+struct ProductionFixtureSeedingError: Error {}
+
 @MainActor
-private final class ProductionFixture {
+final class ProductionFixture {
     let engine = LocalEngine.shared
     private var savedState: ProductionEngineState?
     let cache = SQLiteTranslationCache(path: ":memory:")
@@ -97,20 +99,30 @@ private final class ProductionFixture {
     let defaults: UserDefaults
     let configStore: TranslationConfigStore
     let privacy: TranslationPrivacySettings
-    let suite = "production-translation-" + UUID().uuidString
+    let suite: String
 
-    init(html: Bool = false, body: String? = nil) async throws {
+    init(html: Bool = false, body: String? = nil,
+         suite: String = "production-translation-" + UUID().uuidString,
+         failingSeeding: Bool = false) async throws {
+        self.suite = suite
         defaults = UserDefaults(suiteName: suite)!
         configStore = TranslationConfigStore(defaults: defaults)
         privacy = TranslationPrivacySettings(defaults: defaults)
-        configStore.save(TranslationConfig(enabled: true, baseURL: "https://provider-a.example.invalid/v1", model: "same-model",
-            systemPrompt: "Translate faithfully."))
-        privacy.setEnabled(true, accountID: "mail@example.invalid", isProton: false)
-        privacy.grantServiceConsent(endpoint: configStore.load().baseURL)
-        savedState = await engine.saveProductionState()
-        try await engine.seedProductionMail(cache: cache, html: html, body: body)
-        await engine.installProductionDependencies(TranslationDependencies(configStore: configStore,
-            keyStore: ProductionKeyStore(), transport: transport, privacy: privacy))
+        do {
+            configStore.save(TranslationConfig(enabled: true, baseURL: "https://provider-a.example.invalid/v1", model: "same-model",
+                systemPrompt: "Translate faithfully."))
+            privacy.setEnabled(true, accountID: "mail@example.invalid", isProton: false)
+            privacy.grantServiceConsent(endpoint: configStore.load().baseURL)
+            savedState = await engine.saveProductionState()
+            if failingSeeding { throw ProductionFixtureSeedingError() }
+            try await engine.seedProductionMail(cache: cache, html: html, body: body)
+            await engine.installProductionDependencies(TranslationDependencies(configStore: configStore,
+                keyStore: ProductionKeyStore(), transport: transport, privacy: privacy))
+        } catch {
+            if let savedState { await engine.restoreProductionState(savedState) }
+            defaults.removePersistentDomain(forName: suite)
+            throw error
+        }
     }
 
     func cleanup() async {
@@ -124,7 +136,7 @@ private final class ProductionFixture {
     }
 }
 
-final class ProductionTranslationTests: XCTestCase {
+final class ProductionTranslationTests: IsolatedPreferencesTestCase {
     @MainActor
     func testEmptyVisibleContentDoesNotSendOrWriteCache() async throws {
         let fixture = try await ProductionFixture()

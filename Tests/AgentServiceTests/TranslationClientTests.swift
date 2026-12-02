@@ -1,7 +1,7 @@
 import XCTest
 @testable import PigiCore
 
-final class TranslationClientTests: XCTestCase {
+final class TranslationClientTests: IsolatedPreferencesTestCase {
     private let key = "sk-test-sentinel-816"
 
     // MARK: Request shape
@@ -291,7 +291,7 @@ final class TranslationClientTests: XCTestCase {
     }
 
     func testConfigStoreDefaultsRoundtripAndClamp() throws {
-        let defaults = UserDefaults(suiteName: "pigi-tests.\(UUID().uuidString)")!
+        let defaults = makeDefaults(prefix: "pigi-tests")
         let store = TranslationConfigStore(defaults: defaults)
 
         let loaded = store.load()

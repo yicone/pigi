@@ -125,12 +125,37 @@ private let fixtureMails: [Mail] = (0..<24).map { index in
                     labels: account == proton ? ["INBOX"] : nil)
 }
 
+// Records the disposable suite so every exit path (success, fail, watchdog)
+// can drop its cfprefsd-backed plist again. The real one.yic.pigi domain is
+// only ever read for the before/after fingerprint.
+private enum IsolatedPreferences {
+    static var suite: String?
+    static var defaults: UserDefaults?
+    static func install(suite: String, defaults: UserDefaults) {
+        self.suite = suite
+        self.defaults = defaults
+    }
+    static func cleanup() {
+        guard let suite, let defaults else { return }
+        defaults.removePersistentDomain(forName: suite)
+        self.suite = nil
+        self.defaults = nil
+    }
+}
+
+private struct InjectedFault: Error {}
+
 @main
 @MainActor
 struct ListTranslationWindowRegression {
+    private static var signalSources: [DispatchSourceSignal] = []
+
     static func main() {
         let evidence = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
+        installSignalHandlers()
+        let watchdogSeconds = Double(ProcessInfo.processInfo.environment["PIGI_WINDOW_WATCHDOG_SECONDS"] ?? "") ?? 90
+        DispatchQueue.global().asyncAfter(deadline: .now() + watchdogSeconds) {
+            IsolatedPreferences.cleanup()
             fputs("FAIL: list translation window harness timed out\n", stderr)
             _exit(124)
         }
@@ -139,6 +164,7 @@ struct ListTranslationWindowRegression {
         Task { @MainActor in
             do { try await run(evidence: evidence) }
             catch {
+                IsolatedPreferences.cleanup()
                 fputs("FAIL: \(error)\n", stderr)
                 _exit(1)
             }
@@ -146,7 +172,36 @@ struct ListTranslationWindowRegression {
         app.run()
     }
 
+    private static func installSignalHandlers() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            source.setEventHandler {
+                IsolatedPreferences.cleanup()
+                _exit(128 + sig)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
     private static func run(evidence: URL) async throws {
+        let fingerprintBefore: RealPreferencesFingerprint
+        do {
+            fingerprintBefore = try RealPreferencesFingerprint.read()
+        } catch {
+            fail("cannot read real one.yic.pigi translation preferences")
+        }
+        let suite = ProcessInfo.processInfo.environment["PIGI_TEST_SUITE"]
+            ?? "pigi-tests.list-translation-window.\(UUID().uuidString)"
+        guard suite.hasPrefix("pigi-tests.list-translation-window."),
+              let isolated = UserDefaults(suiteName: suite) else {
+            fail("PIGI_TEST_SUITE is not a usable pigi-tests.list-translation-window.* domain")
+        }
+        isolated.removePersistentDomain(forName: suite)
+        IsolatedPreferences.install(suite: suite, defaults: isolated)
+        CorePreferences.defaults = isolated
+        precondition(CorePreferences.defaults === isolated)
         let config = TranslationConfig(enabled: true, baseURL: "https://translate.example.invalid/v1",
                                        model: "fixture-model", systemPrompt: "fixture prompt")
         UserDefaults.standard.setVolatileDomain([
@@ -161,11 +216,15 @@ struct ListTranslationWindowRegression {
             "sidebarWidthV4": 147,
             "sidebarCollapsed": false,
         ], forName: UserDefaults.argumentDomain)
-        TranslationConfigStore().save(config)
+        TranslationConfigStore(defaults: isolated).save(config)
         let privacy = TranslationPrivacySettings.shared
         privacy.removeAccount(proton)
         privacy.grantServiceConsent(endpoint: config.baseURL)
         privacy.setEnabled(true, accountID: allowed, isProton: false)
+        guard isolated.data(forKey: "translation.privacy.v1") != nil else {
+            fail("privacy writes did not land in the isolated preference suite")
+        }
+        try await injectFaultIfRequested()
 
         let translator = HoldingTranslator()
         let cache = SQLiteTranslationCache(path: ":memory:")
@@ -422,8 +481,45 @@ struct ListTranslationWindowRegression {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(log).write(to: evidence.appendingPathComponent("requests.json"))
         print("PASS: window harness keychain reads 0, evidence \(evidence.path)")
+        guard let fingerprintAfter = try? RealPreferencesFingerprint.read(),
+              fingerprintAfter == fingerprintBefore else {
+            fail("real one.yic.pigi translation prefs changed")
+        }
+        print("PASS: real one.yic.pigi translation preferences unchanged")
+        IsolatedPreferences.cleanup()
         window.orderOut(nil)
         exit(0)
+    }
+
+    // Acceptance-evidence only: PIGI_WINDOW_FAULT exercises every cleanup path
+    // while the disposable suite is populated.
+    private static func injectFaultIfRequested() async throws {
+        guard let fault = ProcessInfo.processInfo.environment["PIGI_WINDOW_FAULT"],
+              !fault.isEmpty else { return }
+        switch fault {
+        case "throw":
+            throw InjectedFault()
+        case "fail":
+            fail("injected fault")
+        case "watchdog":
+            try await Task.sleep(for: .seconds(600))
+        case "sigterm":
+            kill(getpid(), SIGTERM)
+            try await Task.sleep(for: .seconds(30))
+            fail("injected SIGTERM was not handled")
+        case "sigint":
+            kill(getpid(), SIGINT)
+            try await Task.sleep(for: .seconds(30))
+            fail("injected SIGINT was not handled")
+        case "sighup":
+            kill(getpid(), SIGHUP)
+            try await Task.sleep(for: .seconds(30))
+            fail("injected SIGHUP was not handled")
+        case "sigkill":
+            kill(getpid(), SIGKILL)
+        default:
+            fail("unknown PIGI_WINDOW_FAULT")
+        }
     }
 }
 
@@ -811,5 +907,6 @@ private func wait(_ label: String, timeout: TimeInterval = 3, _ ready: () -> Boo
 
 private func fail(_ message: String) -> Never {
     fputs("FAIL: \(message)\n", stderr)
+    IsolatedPreferences.cleanup()
     _exit(1)
 }

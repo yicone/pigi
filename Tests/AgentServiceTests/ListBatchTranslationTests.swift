@@ -2,7 +2,7 @@ import XCTest
 @testable import PigiCore
 
 @MainActor
-final class ListBatchTranslationTests: XCTestCase {
+final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
     private let chinese = "这是一封中文邮件，请查看附件并回复，谢谢。"
 
     func testVisibleBoundaryDropsOffscreenAndRowsOutsideTheCurrentList() {
@@ -340,9 +340,7 @@ final class ListBatchTranslationTests: XCTestCase {
     }
 
     func testDefaultOffAndMissingConsentSkipWithoutGranting() async throws {
-        let suite = "list-translation-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = makeDefaults(prefix: "list-translation")
         let privacy = TranslationPrivacySettings(defaults: defaults)
         let endpoint = "https://translate.example.invalid/v1"
         let open = "open@example.invalid"

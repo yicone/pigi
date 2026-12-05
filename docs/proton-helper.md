@@ -44,7 +44,7 @@ Synthetic handshake (contains no account data):
 | `list` | `page` ≥ 0, `limit` 1–100 | Array of `{id,subject,time,unread}` for inbox, newest first; time is Unix seconds |
 | `decrypt` | `id` nonempty, ≤1024 bytes | `{body,mime_type,signature_status:"unverified"}`; UTF-8 plaintext decrypted locally with matching AddressID key |
 | `snapshot` | `after` stable ID (empty initially), `limit` 1–100 | Array of message IDs from all folders; uses `AfterID`, not page offsets |
-| `metadata` | `id` | `{id,subject,time,unread,sender_name,sender_email,to,labels,size}`; time is Unix seconds; `to` is an array of `{name,email}` To recipients (empty array when none; entries without an address are dropped; CC/BCC are not exported) |
+| `metadata` | `id` | `{id,subject,time,unread,sender_name,sender_email,to,labels,size}`; time is Unix seconds; `to` is an array of `{name,email}` To recipients (empty array when none; entries without an address are dropped; CC/BCC are not exported). Helpers built before `to` announce the same protocol 1 / 0.4.0 and omit it, so Swift decodes a missing or `null` `to` as no recipients; Swift built before `to` ignores the extra field |
 | `labels` | `{}` | Array of `{id,name,parent,type}`; user labels and folders |
 | `latest` | `{}` | `{cursor}` sampled before starting a snapshot |
 | `events` | `cursor` | `{cursor,more,reset,changes:[{id,deleted}]}`; fetches current metadata for partial flag events; refreshes address keys on key/address changes |

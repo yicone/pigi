@@ -43,6 +43,23 @@ struct ProtonSyncMetadata: Codable, Sendable {
     }
 }
 
+extension ProtonSyncMetadata {
+    // Helpers built before `to` existed share protocol 1 / 0.4.0 and omit it;
+    // missing or null decodes as no recipients instead of failing the sync.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        subject = try c.decode(String.self, forKey: .subject)
+        time = try c.decode(Int.self, forKey: .time)
+        unread = try c.decode(Bool.self, forKey: .unread)
+        sender_name = try c.decode(String.self, forKey: .sender_name)
+        sender_email = try c.decode(String.self, forKey: .sender_email)
+        to = try c.decodeIfPresent([ProtonSyncAddress].self, forKey: .to) ?? []
+        labels = try c.decode([String].self, forKey: .labels)
+        size = try c.decode(Int.self, forKey: .size)
+    }
+}
+
 public struct ProtonLabel: Codable, Identifiable, Sendable, Equatable {
     public let id: String
     public let name: String

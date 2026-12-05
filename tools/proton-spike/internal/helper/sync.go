@@ -62,24 +62,35 @@ func (b *ProtonBackend) reloadKeys(ctx context.Context) error {
 	return nil
 }
 
+type syncAddress struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
 type syncMetadata struct {
-	ID          string   `json:"id"`
-	Subject     string   `json:"subject"`
-	Time        int64    `json:"time"`
-	Unread      bool     `json:"unread"`
-	SenderName  string   `json:"sender_name"`
-	SenderEmail string   `json:"sender_email"`
-	Labels      []string `json:"labels"`
-	Size        int      `json:"size"`
+	ID          string        `json:"id"`
+	Subject     string        `json:"subject"`
+	Time        int64         `json:"time"`
+	Unread      bool          `json:"unread"`
+	SenderName  string        `json:"sender_name"`
+	SenderEmail string        `json:"sender_email"`
+	To          []syncAddress `json:"to"`
+	Labels      []string      `json:"labels"`
+	Size        int           `json:"size"`
 }
 
 func metadata(r proton.MessageMetadata) syncMetadata {
-	m := syncMetadata{ID: r.ID, Subject: r.Subject, Time: r.Time, Unread: bool(r.Unread), Labels: r.LabelIDs, Size: r.Size}
+	m := syncMetadata{ID: r.ID, Subject: r.Subject, Time: r.Time, Unread: bool(r.Unread), To: []syncAddress{}, Labels: r.LabelIDs, Size: r.Size}
 	if m.Labels == nil {
 		m.Labels = []string{}
 	}
 	if r.Sender != nil {
 		m.SenderName, m.SenderEmail = r.Sender.Name, r.Sender.Address
+	}
+	for _, a := range r.ToList {
+		if a != nil && a.Address != "" {
+			m.To = append(m.To, syncAddress{a.Name, a.Address})
+		}
 	}
 	return m
 }

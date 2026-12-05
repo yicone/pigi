@@ -1,5 +1,10 @@
 import Foundation
 
+struct ProtonSyncAddress: Codable, Sendable {
+    let name: String
+    let email: String
+}
+
 struct ProtonSyncMetadata: Codable, Sendable {
     let id: String
     let subject: String
@@ -7,8 +12,27 @@ struct ProtonSyncMetadata: Codable, Sendable {
     let unread: Bool
     let sender_name: String
     let sender_email: String
+    let to: [ProtonSyncAddress]
     let labels: [String]
     let size: Int
+
+    /// Recipients as a To header value, matching what Gmail/IMAP store in `to_addr`.
+    /// Empty when the message has no recipients; never the account address.
+    var toHeader: String {
+        to.compactMap { recipient -> String? in
+            let email = Self.singleLine(recipient.email)
+            guard !email.isEmpty else { return nil }
+            let name = Self.singleLine(recipient.name)
+            guard !name.isEmpty, name.caseInsensitiveCompare(email) != .orderedSame else { return email }
+            guard name.contains(where: { ",;:<>@\"\\()[]".contains($0) }) else { return "\(name) <\(email)>" }
+            let quoted = name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(quoted)\" <\(email)>"
+        }.joined(separator: ", ")
+    }
+
+    private static func singleLine(_ value: String) -> String {
+        value.components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+    }
 
     var mappedLabels: [String] {
         let system = ["0": "INBOX", "1": "DRAFT", "2": "SENT", "3": "TRASH", "4": "SPAM",
@@ -16,6 +40,23 @@ struct ProtonSyncMetadata: Codable, Sendable {
         var result = labels.map { system[$0] ?? "proton:" + $0 }
         if unread { result.append("UNREAD") }
         return Array(Set(result)).sorted()
+    }
+}
+
+extension ProtonSyncMetadata {
+    // Helpers built before `to` existed share protocol 1 / 0.4.0 and omit it;
+    // missing or null decodes as no recipients instead of failing the sync.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        subject = try c.decode(String.self, forKey: .subject)
+        time = try c.decode(Int.self, forKey: .time)
+        unread = try c.decode(Bool.self, forKey: .unread)
+        sender_name = try c.decode(String.self, forKey: .sender_name)
+        sender_email = try c.decode(String.self, forKey: .sender_email)
+        to = try c.decodeIfPresent([ProtonSyncAddress].self, forKey: .to) ?? []
+        labels = try c.decode([String].self, forKey: .labels)
+        size = try c.decode(Int.self, forKey: .size)
     }
 }
 

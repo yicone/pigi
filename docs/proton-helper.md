@@ -44,7 +44,7 @@ Synthetic handshake (contains no account data):
 | `list` | `page` ≥ 0, `limit` 1–100 | Array of `{id,subject,time,unread}` for inbox, newest first; time is Unix seconds |
 | `decrypt` | `id` nonempty, ≤1024 bytes | `{body,mime_type,signature_status:"unverified"}`; UTF-8 plaintext decrypted locally with matching AddressID key |
 | `snapshot` | `after` stable ID (empty initially), `limit` 1–100 | Array of message IDs from all folders; uses `AfterID`, not page offsets |
-| `metadata` | `id` | `{id,subject,time,unread,sender_name,sender_email,labels,size}`; time is Unix seconds |
+| `metadata` | `id` | `{id,subject,time,unread,sender_name,sender_email,to,labels,size}`; time is Unix seconds; `to` is an array of `{name,email}` To recipients (empty array when none; entries without an address are dropped; CC/BCC are not exported). Helpers built before `to` announce the same protocol 1 / 0.4.0 and omit it, so Swift decodes a missing or `null` `to` as no recipients; Swift built before `to` ignores the extra field |
 | `labels` | `{}` | Array of `{id,name,parent,type}`; user labels and folders |
 | `latest` | `{}` | `{cursor}` sampled before starting a snapshot |
 | `events` | `cursor` | `{cursor,more,reset,changes:[{id,deleted}]}`; fetches current metadata for partial flag events; refreshes address keys on key/address changes |
@@ -152,7 +152,11 @@ notarization result.
 The engine samples the latest event cursor before its first ID-paged snapshot.
 Each metadata/body pair is retrieved using read-only endpoints, decrypted with the
 message AddressID key, and saved to SQLite with milliseconds for the existing
-mail date model. Decrypted PGP/MIME entities use the existing MIME parser to extract text/HTML.
+mail date model. `to_addr` stores the metadata To recipients as a header-style
+list (`Name <email>, email`); it is empty when the message has none and never
+falls back to the account address. Records saved before this change keep their
+old value until Proton metadata for that message is fetched again.
+Decrypted PGP/MIME entities use the existing MIME parser to extract text/HTML.
 HTML is compressed; searchable plaintext and snippets are local.
 System IDs map to INBOX/STARRED/TRASH/SPAM/SENT/DRAFT/ARCHIVE/ALL; custom labels use
 `proton:<id>` and an account-scoped catalog preserving name, parent and type.

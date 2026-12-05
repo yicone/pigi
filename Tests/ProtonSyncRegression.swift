@@ -63,9 +63,9 @@ actor FixtureProton: ProtonSyncRemote {
     }
     func failEvents(_ code: ProtonHelperError?) { eventError = code }
     func callCounts() -> (Int, Int) { (latestCalls, snapshotCalls) }
-    func put(_ id: String, unread: Bool = true, labels: [String] = ["0", "5", "custom"], text: String = "fixture plaintext", html: Bool = false, signature: String? = nil) {
+    func put(_ id: String, unread: Bool = true, labels: [String] = ["0", "5", "custom"], text: String = "fixture plaintext", html: Bool = false, signature: String? = nil, to: [ProtonSyncAddress] = []) {
         rows[id] = ProtonSyncMetadata(id: id, subject: "Fixture \(id)", time: Int(Date().timeIntervalSince1970), unread: unread,
-                                     sender_name: "Fixture sender", sender_email: "sender@example.test", labels: labels, size: 42)
+                                     sender_name: "Fixture sender", sender_email: "sender@example.test", to: to, labels: labels, size: 42)
         bodies[id] = ProtonMessageBody(body: text, mimeType: html ? "text/html" : "text/plain", signatureStatus: signature)
     }
     func mimeBody(_ id: String, body: String) { bodies[id] = ProtonMessageBody(body: body, mimeType: "multipart/mixed") }
@@ -124,6 +124,7 @@ extension LocalEngine {
         try await timeoutRecoveryCases()
         try await errorKindCases()
         try await networkSettingCases()
+        try await recipientCases()
         let email = "fixture@example.test", other = "other@example.test"
         let engine = LocalEngine(), remote = FixtureProton()
         await remote.put("one", signature: "verified")
@@ -494,6 +495,124 @@ extension LocalEngine {
             precondition(actual == expected, "\(email): second migrate changed kind")
         }
         print("PASS: last_error_kind migration adds the column and backfills message-classified kinds idempotently")
+    }
+
+    // to_addr holds the message's real To recipients, never the account address.
+    static func recipientCases() async throws {
+        func wire(_ to: String?) -> Data {
+            let field = to.map { #""to":\#($0),"# } ?? ""
+            return Data(#"{"id":"w","subject":"s","time":1,"unread":false,"sender_name":"","sender_email":"sender@example.test",\#(field)"labels":[],"size":1}"#.utf8)
+        }
+        precondition(String(decoding: wire(nil), as: UTF8.self).contains(#""to""#) == false)
+        for (label, to) in [("omitted", nil), ("null", "null"), ("empty", "[]")] as [(String, String?)] {
+            let decoded = try JSONDecoder().decode(ProtonSyncMetadata.self, from: wire(to))
+            precondition(decoded.to.isEmpty && decoded.toHeader.isEmpty, "\(label) to must decode as no recipients")
+        }
+        let valid = try JSONDecoder().decode(ProtonSyncMetadata.self, from: wire(#"[{"name":"Wire","email":"wire@example.test"},{"name":"","email":"plain@example.test"}]"#))
+        precondition(valid.toHeader == "Wire <wire@example.test>, plain@example.test", "wire decode: \(valid.toHeader)")
+        let missingLabels = Data(#"{"id":"w","subject":"s","time":1,"unread":false,"sender_name":"","sender_email":"sender@example.test","size":1}"#.utf8)
+        precondition((try? JSONDecoder().decode(ProtonSyncMetadata.self, from: missingLabels)) == nil, "other fields stay required")
+        struct PreRecipientMetadata: Decodable {
+            let id: String, subject: String, time: Int, unread: Bool, sender_name: String, sender_email: String, labels: [String], size: Int
+        }
+        let legacy = try JSONDecoder().decode(PreRecipientMetadata.self, from: wire(#"[{"name":"Wire","email":"wire@example.test"}]"#))
+        precondition(legacy.id == "w" && legacy.sender_email == "sender@example.test")
+        print("PASS: metadata decodes omitted/null/empty/valid to; pre-recipient decoders accept the new field")
+
+        let email = "recipients@example.test"
+        let engine = LocalEngine(), remote = FixtureProton()
+        await remote.put("sent", labels: ["2", "5"], to: [ProtonSyncAddress(name: "Sent Recipient", email: "sent-to@example.test")])
+        await remote.put("multi", to: [
+            ProtonSyncAddress(name: "First", email: "first@example.test"),
+            ProtonSyncAddress(name: "", email: "second@example.test"),
+            ProtonSyncAddress(name: "Last, Name", email: "third@example.test"),
+            ProtonSyncAddress(name: "same@example.test", email: "same@example.test"),
+            ProtonSyncAddress(name: "Blank", email: " "),
+        ])
+        await remote.put("none")
+        await remote.rescan(["multi", "none", "sent"], latest: "r0")
+        try await engine.fixture(email, remote: remote)
+        try await engine.pullProton(email, remote: remote)
+        func stored(_ id: String) async throws -> (to: String?, labels: String?) {
+            let row = try await engine.inspect("SELECT to_addr,labels FROM messages WHERE account='\(email)' AND id='\(id)'").first
+            return (row?["to_addr"]?.text, row?["labels"]?.text)
+        }
+        let sent = try await stored("sent")
+        precondition(sent.to == "Sent Recipient <sent-to@example.test>" && sent.labels?.contains("SENT") == true, "sent: \(sent.to ?? "nil")")
+        let multi = try await stored("multi")
+        precondition(multi.to == #"First <first@example.test>, second@example.test, "Last, Name" <third@example.test>, same@example.test"#,
+                     "multi: \(multi.to ?? "nil")")
+        let none = try await stored("none")
+        precondition(none.to == "", "missing recipients must stay empty, got \(none.to ?? "nil")")
+        print("PASS: Proton to_addr stores real sent/multiple recipients and stays empty without falling back to the account")
+
+        await remote.put("none", to: [ProtonSyncAddress(name: "Later", email: "later@example.test")])
+        await remote.put("sent", labels: ["2", "5"])
+        await remote.event("r0", next: "r1", changes: [("none", false), ("sent", false)])
+        try await engine.pullProton(email, remote: remote)
+        try await engine.pullProton(email, remote: remote)
+        let updated = try await stored("none"), cleared = try await stored("sent")
+        precondition(updated.to == "Later <later@example.test>" && cleared.to == "", "event replay: \(updated.to ?? "nil") / \(cleared.to ?? "nil")")
+        print("PASS: event replay rewrites to_addr from current Proton metadata")
+        try await helperRecipientWireCases()
+    }
+
+    // The same protocol 1 / 0.4.0 handshake is announced by helpers with and
+    // without `to`; sync through the real pipe client must still store mail.
+    static func helperRecipientWireCases() async throws {
+        let email = "wire-recipients@example.test"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("proton-recipients-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("helper")
+        let source = """
+        #!/usr/bin/python3
+        import json,sys
+        for line in sys.stdin:
+            r=json.loads(line)
+            m=r['method']
+            p=r.get('params') or {}
+            if m=='hello':
+                result={'protocol':1,'helper_version':'0.4.0','max_frame_bytes':8388608,'methods':['configure_network','login','list','decrypt','logout','snapshot','metadata','labels','latest','events','session','resume']}
+            elif m=='configure_network':
+                result={'configured':True}
+            elif m=='session':
+                result={'uid':'synthetic','access':'synthetic','refresh':'synthetic','salted':'c3ludGhldGlj','email':'\(email)'}
+            elif m=='latest':
+                result={'cursor':'w0'}
+            elif m=='labels':
+                result=[]
+            elif m=='snapshot':
+                result=['empty','multi','null','omitted'] if p['after']=='' else []
+            elif m=='metadata':
+                result={'id':p['id'],'subject':'Fixture','time':1,'unread':False,'sender_name':'Fixture sender','sender_email':'sender@example.test','labels':['2','5'],'size':1}
+                if p['id']=='null':
+                    result['to']=None
+                elif p['id']=='empty':
+                    result['to']=[]
+                elif p['id']=='multi':
+                    result['to']=[{'name':'First','email':'first@example.test'},{'name':'Last, Name','email':'third@example.test'}]
+            elif m=='decrypt':
+                result={'body':'synthetic body','mime_type':'text/plain','signature_status':'unverified'}
+            elif m=='events':
+                result={'cursor':p['cursor'],'more':False,'reset':False,'changes':[]}
+            else:
+                result={'logged_out':True}
+            print(json.dumps({'version':1,'id':r['id'],'result':result}),flush=True)
+        """
+        try source.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let session = ProtonSession(client: ProtonHelperClient(executable: executable), email: email)
+        let engine = LocalEngine()
+        try await engine.fixture(email, remote: session)
+        try await engine.pullProton(email, remote: session)
+        let rows = try await engine.inspect("SELECT id,to_addr,labels FROM messages WHERE account='\(email)' ORDER BY id")
+        let stored = Dictionary(uniqueKeysWithValues: rows.map { ($0["id"]?.text ?? "", $0["to_addr"]?.text) })
+        precondition(rows.count == 4 && rows.allSatisfy { $0["labels"]?.text?.contains("SENT") == true }, "wire rows: \(rows.count)")
+        precondition(stored["omitted"] == "" && stored["null"] == "" && stored["empty"] == "", "missing recipients must store empty")
+        precondition(stored["multi"] == #"First <first@example.test>, "Last, Name" <third@example.test>"#, "multi: \(stored["multi"].flatMap { $0 } ?? "nil")")
+        try await session.client.logout()
+        print("PASS: helper without to (omitted/null) and with to (empty/multi) syncs through the pipe; to_addr empty or real, never the account")
     }
 
     static func restoreProxyDefaults() {

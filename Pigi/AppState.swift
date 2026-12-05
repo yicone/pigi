@@ -590,12 +590,7 @@ final class AppState {
                     mails[index] = mail
                     if wasLoaded { Task { await self.loadBody(mail.id) } }
                     touched += 1
-                } else if mails[index].isUnread != mail.isUnread || mails[index].isStarred != mail.isStarred
-                    || mails[index].code != mail.code || mails[index].unsubKind != mail.unsubKind {
-                    mails[index].isUnread = mail.isUnread
-                    mails[index].isStarred = mail.isStarred
-                    mails[index].code = mail.code
-                    mails[index].unsubKind = mail.unsubKind
+                } else if mails[index].mergeListFields(from: mail) {
                     touched += 1
                 }
             } else {

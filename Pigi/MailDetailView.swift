@@ -168,9 +168,11 @@ struct MailDetailContent: View {
                     Text(mail.senderEmail)
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
-                    Text("收件人:\(mail.accountID)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
+                    if let recipientLine = mail.recipientLine {
+                        Text(recipientLine)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .lineLimit(1)
                 Text(mail.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(Locale(identifier: "zh_CN"))))

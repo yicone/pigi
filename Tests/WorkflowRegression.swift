@@ -101,6 +101,32 @@ struct WorkflowRegression {
                 precondition(pasteboard.string(forType: .string) == "001234")
                 print("PASS: notification code copy preserves leading zeros and ignores missing payload")
 
+                func item(_ toAddr: String?) -> ArchiveItem {
+                    ArchiveItem(account: "me@example.com", id: "sent-1", date: 1_000, subject: "Sent", fromName: "Me",
+                                fromEmail: "me@example.com", snippet: "", unread: 0, starred: 0, status: "inbox", seq: 1,
+                                code: nil, unsubKind: nil, labels: #"["SENT"]"#, toAddr: toAddr)
+                }
+                let sent = item(" Friend <friend@example.net>, other@example.org ").mail
+                precondition(sent.recipients == "Friend <friend@example.net>, other@example.org")
+                precondition(sent.recipientLine == "收件人:Friend <friend@example.net>, other@example.org")
+                precondition(sent.recipientLine?.contains(sent.accountID) == false)
+                for missing in [nil, "", "  \n"] {
+                    let mail = item(missing).mail
+                    precondition(mail.recipients == nil && mail.recipientLine == nil)
+                }
+                print("PASS: sent mail detail shows the stored To; empty To hides the line instead of showing the account")
+
+                var cached = item(nil).mail
+                precondition(cached.mergeListFields(from: sent) && cached.recipients == sent.recipients)
+                precondition(!cached.mergeListFields(from: sent))
+                precondition(cached.mergeListFields(from: item(nil).mail) && cached.recipients == nil)
+                var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(sent)) as! [String: Any]
+                legacy["recipients"] = nil
+                let decoded = try JSONDecoder().decode(Mail.self, from: JSONSerialization.data(withJSONObject: legacy))
+                precondition(decoded.recipients == nil && decoded.recipientLine == nil)
+                precondition(ArchiveSettings.schema == 4)
+                print("PASS: cached mails pick up the To on the schema-bumped pull; old caches still decode")
+
                 exit(0)
             } catch {
                 fputs("FAIL: \(error)\n", stderr)

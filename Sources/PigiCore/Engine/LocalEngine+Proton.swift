@@ -238,7 +238,7 @@ extension LocalEngine {
                 inlineImages = []
             }
             try save(Draft(account: email, id: id, threadID: nil, date: meta.time * 1000, subject: meta.subject,
-                           name: meta.sender_name, address: meta.sender_email, to: email,
+                           name: meta.sender_name, address: meta.sender_email, to: meta.toHeader,
                            snippet: String(text.prefix(200)), labels: meta.mappedLabels, attachments: attachments,
                            inlineImages: inlineImages, size: meta.size,
                            html: html, text: text, headers: [:], signatureStatus: body.signatureStatus))

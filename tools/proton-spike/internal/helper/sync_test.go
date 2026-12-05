@@ -26,7 +26,9 @@ func TestSyncReadOnlyMappingAndSessionRefresh(t *testing.T) {
 			if r.Method != "GET" {
 				t.Error("message fetch mutated state")
 			}
-			_, _ = w.Write([]byte(`{"Code":1000,"Message":{"ID":"one","AddressID":"address","Subject":"Fixture","Time":123,"Unread":1,"Sender":{"Name":"Sender","Address":"sender@example.test"},"LabelIDs":["0","5","custom"],"Size":42}}`))
+			_, _ = w.Write([]byte(`{"Code":1000,"Message":{"ID":"one","AddressID":"address","Subject":"Fixture","Time":123,"Unread":1,"Sender":{"Name":"Sender","Address":"sender@example.test"},"ToList":[{"Name":"First","Address":"first@example.test"},null,{"Name":"Nameless","Address":""},{"Name":"","Address":"second@example.test"}],"CCList":[{"Name":"Copy","Address":"copy@example.test"}],"LabelIDs":["0","5","custom"],"Size":42}}`))
+		case "/mail/v4/messages/two":
+			_, _ = w.Write([]byte(`{"Code":1000,"Message":{"ID":"two","AddressID":"address","Subject":"Fixture","Time":124,"Sender":{"Name":"Sender","Address":"sender@example.test"},"LabelIDs":["2"],"Size":7}}`))
 		case "/core/v4/labels":
 			if r.Method != "GET" {
 				t.Error("labels mutated state")
@@ -87,6 +89,15 @@ func TestSyncReadOnlyMappingAndSessionRefresh(t *testing.T) {
 	meta := call("metadata", `{"id":"one"}`).(syncMetadata)
 	if !meta.Unread || meta.SenderEmail != "sender@example.test" || len(meta.Labels) != 3 || meta.Time != 123 {
 		t.Fatal("metadata mapping")
+	}
+	if got, _ := json.Marshal(meta.To); string(got) != `[{"name":"First","email":"first@example.test"},{"name":"","email":"second@example.test"}]` {
+		t.Fatalf("recipient mapping: %s", got)
+	}
+	if got, _ := json.Marshal(meta); strings.Contains(string(got), "copy@example.test") {
+		t.Fatalf("CC must not be exported: %s", got)
+	}
+	if got, _ := json.Marshal(call("metadata", `{"id":"two"}`)); !strings.Contains(string(got), `"to":[]`) {
+		t.Fatalf("missing recipients must encode as an empty array: %s", got)
 	}
 	labels := call("labels", `{}`).([]syncLabel)
 	if len(labels) != 2 || labels[0].ID != "custom" || labels[1].ID != "folder" || labels[1].Parent != "parent" {

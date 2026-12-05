@@ -63,9 +63,9 @@ actor FixtureProton: ProtonSyncRemote {
     }
     func failEvents(_ code: ProtonHelperError?) { eventError = code }
     func callCounts() -> (Int, Int) { (latestCalls, snapshotCalls) }
-    func put(_ id: String, unread: Bool = true, labels: [String] = ["0", "5", "custom"], text: String = "fixture plaintext", html: Bool = false, signature: String? = nil) {
+    func put(_ id: String, unread: Bool = true, labels: [String] = ["0", "5", "custom"], text: String = "fixture plaintext", html: Bool = false, signature: String? = nil, to: [ProtonSyncAddress] = []) {
         rows[id] = ProtonSyncMetadata(id: id, subject: "Fixture \(id)", time: Int(Date().timeIntervalSince1970), unread: unread,
-                                     sender_name: "Fixture sender", sender_email: "sender@example.test", labels: labels, size: 42)
+                                     sender_name: "Fixture sender", sender_email: "sender@example.test", to: to, labels: labels, size: 42)
         bodies[id] = ProtonMessageBody(body: text, mimeType: html ? "text/html" : "text/plain", signatureStatus: signature)
     }
     func mimeBody(_ id: String, body: String) { bodies[id] = ProtonMessageBody(body: body, mimeType: "multipart/mixed") }
@@ -124,6 +124,7 @@ extension LocalEngine {
         try await timeoutRecoveryCases()
         try await errorKindCases()
         try await networkSettingCases()
+        try await recipientCases()
         let email = "fixture@example.test", other = "other@example.test"
         let engine = LocalEngine(), remote = FixtureProton()
         await remote.put("one", signature: "verified")
@@ -494,6 +495,51 @@ extension LocalEngine {
             precondition(actual == expected, "\(email): second migrate changed kind")
         }
         print("PASS: last_error_kind migration adds the column and backfills message-classified kinds idempotently")
+    }
+
+    // to_addr holds the message's real To recipients, never the account address.
+    static func recipientCases() async throws {
+        let wire = #"{"id":"w","subject":"s","time":1,"unread":false,"sender_name":"","sender_email":"sender@example.test","to":[{"name":"Wire","email":"wire@example.test"}],"labels":[],"size":1}"#
+        let decoded = try JSONDecoder().decode(ProtonSyncMetadata.self, from: Data(wire.utf8))
+        precondition(decoded.toHeader == "Wire <wire@example.test>", "wire decode: \(decoded.toHeader)")
+        let empty = try JSONDecoder().decode(ProtonSyncMetadata.self, from: Data(wire.replacingOccurrences(of: #"[{"name":"Wire","email":"wire@example.test"}]"#, with: "[]").utf8))
+        precondition(empty.toHeader.isEmpty)
+
+        let email = "recipients@example.test"
+        let engine = LocalEngine(), remote = FixtureProton()
+        await remote.put("sent", labels: ["2", "5"], to: [ProtonSyncAddress(name: "Sent Recipient", email: "sent-to@example.test")])
+        await remote.put("multi", to: [
+            ProtonSyncAddress(name: "First", email: "first@example.test"),
+            ProtonSyncAddress(name: "", email: "second@example.test"),
+            ProtonSyncAddress(name: "Last, Name", email: "third@example.test"),
+            ProtonSyncAddress(name: "same@example.test", email: "same@example.test"),
+            ProtonSyncAddress(name: "Blank", email: " "),
+        ])
+        await remote.put("none")
+        await remote.rescan(["multi", "none", "sent"], latest: "r0")
+        try await engine.fixture(email, remote: remote)
+        try await engine.pullProton(email, remote: remote)
+        func stored(_ id: String) async throws -> (to: String?, labels: String?) {
+            let row = try await engine.inspect("SELECT to_addr,labels FROM messages WHERE account='\(email)' AND id='\(id)'").first
+            return (row?["to_addr"]?.text, row?["labels"]?.text)
+        }
+        let sent = try await stored("sent")
+        precondition(sent.to == "Sent Recipient <sent-to@example.test>" && sent.labels?.contains("SENT") == true, "sent: \(sent.to ?? "nil")")
+        let multi = try await stored("multi")
+        precondition(multi.to == #"First <first@example.test>, second@example.test, "Last, Name" <third@example.test>, same@example.test"#,
+                     "multi: \(multi.to ?? "nil")")
+        let none = try await stored("none")
+        precondition(none.to == "", "missing recipients must stay empty, got \(none.to ?? "nil")")
+        print("PASS: Proton to_addr stores real sent/multiple recipients and stays empty without falling back to the account")
+
+        await remote.put("none", to: [ProtonSyncAddress(name: "Later", email: "later@example.test")])
+        await remote.put("sent", labels: ["2", "5"])
+        await remote.event("r0", next: "r1", changes: [("none", false), ("sent", false)])
+        try await engine.pullProton(email, remote: remote)
+        try await engine.pullProton(email, remote: remote)
+        let updated = try await stored("none"), cleared = try await stored("sent")
+        precondition(updated.to == "Later <later@example.test>" && cleared.to == "", "event replay: \(updated.to ?? "nil") / \(cleared.to ?? "nil")")
+        print("PASS: event replay rewrites to_addr from current Proton metadata")
     }
 
     static func restoreProxyDefaults() {

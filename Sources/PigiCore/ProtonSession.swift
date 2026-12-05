@@ -1,5 +1,10 @@
 import Foundation
 
+struct ProtonSyncAddress: Codable, Sendable {
+    let name: String
+    let email: String
+}
+
 struct ProtonSyncMetadata: Codable, Sendable {
     let id: String
     let subject: String
@@ -7,8 +12,27 @@ struct ProtonSyncMetadata: Codable, Sendable {
     let unread: Bool
     let sender_name: String
     let sender_email: String
+    let to: [ProtonSyncAddress]
     let labels: [String]
     let size: Int
+
+    /// Recipients as a To header value, matching what Gmail/IMAP store in `to_addr`.
+    /// Empty when the message has no recipients; never the account address.
+    var toHeader: String {
+        to.compactMap { recipient -> String? in
+            let email = Self.singleLine(recipient.email)
+            guard !email.isEmpty else { return nil }
+            let name = Self.singleLine(recipient.name)
+            guard !name.isEmpty, name.caseInsensitiveCompare(email) != .orderedSame else { return email }
+            guard name.contains(where: { ",;:<>@\"\\()[]".contains($0) }) else { return "\(name) <\(email)>" }
+            let quoted = name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(quoted)\" <\(email)>"
+        }.joined(separator: ", ")
+    }
+
+    private static func singleLine(_ value: String) -> String {
+        value.components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+    }
 
     var mappedLabels: [String] {
         let system = ["0": "INBOX", "1": "DRAFT", "2": "SENT", "3": "TRASH", "4": "SPAM",

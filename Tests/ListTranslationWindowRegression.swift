@@ -235,6 +235,7 @@ struct ListTranslationWindowRegression {
 
         let indexEngine = try await seedOriginalMailIndex()
         let state = AppState()
+        try await checkLongRowLayout(state: state, evidence: evidence)
         state.listTranslationSession = ListTranslationSession(
             credentialConfigured: { true },
             makeTranslator: { _ in translator },
@@ -893,6 +894,42 @@ private func save(_ window: NSWindow, _ url: URL) {
     view.cacheDisplay(in: view.bounds, to: rep)
     guard let png = rep.representation(using: .png, properties: [:]) else { return }
     try? png.write(to: url)
+}
+
+/// Capture the production row with long synthetic text; native tooltip appearance is a manual check.
+@MainActor
+private func checkLongRowLayout(state: AppState, evidence: URL) async throws {
+    var mail = fixtureMails[0]
+    mail.subject = String(repeating: "Original subject **literal** 中文 👋 ", count: 8) + "SUBJECT-END"
+    mail.snippet = String(repeating: "Original summary [literal](https://example.invalid) ", count: 12) + "SUMMARY-END"
+    let translatedSubject = String(repeating: "译文主题 中文 👋 ", count: 8) + "译文主题结束"
+    let translatedSnippet = String(repeating: "译文摘要 **原样文本** ", count: 12) + "译文摘要结束"
+    let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 320, height: 150),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    defer {
+        state.listTranslations.removeValue(forKey: mail.id)
+        window.orderOut(nil)
+    }
+    for mode in ["original", "translated", "stale", "empty-summary"] {
+        if mode == "empty-summary" { mail.snippet = "" }
+        state.listTranslations[mail.id] = mode == "original" || mode == "empty-summary" ? nil : ListRowTranslation(
+            subject: translatedSubject, snippet: translatedSnippet,
+            sourceHash: mode == "stale" ? "stale" : ListTranslationCache.sourceHash(subject: mail.subject, snippet: mail.snippet))
+        var opened = false
+        let host = NSHostingView(rootView: MailRow(mail: mail, showsAccount: false, isSelected: false,
+                                                 onOpen: { opened = true }).environment(state))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        try await Task.sleep(for: .milliseconds(400))
+        host.layoutSubtreeIfNeeded()
+        save(window, evidence.appendingPathComponent("hover-\(mode).png"))
+        guard host.bounds.width == 320, host.fittingSize.height <= (mode == "translated" ? 90 : 70) else {
+            fail("\(mode): long text expanded the single-line row")
+        }
+        guard !opened else { fail("rendering the row opened a mail") }
+        print("PASS: \(mode) long-text row keeps compact layout without opening mail (tooltip appearance not automated)")
+    }
 }
 
 @MainActor

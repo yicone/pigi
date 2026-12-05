@@ -225,11 +225,13 @@ struct MailRow: View {
                     }
                     .font(.system(size: 13))
                     .lineLimit(1)
+                    .help(Text(verbatim: listLine.subject + "\n" + listLine.snippet))
                     if listLine.translated {
                         Text(mail.subject + " " + mail.snippet)
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
+                            .help(Text(verbatim: mail.subject + "\n" + mail.snippet))
                             .accessibilityIdentifier("mail.list.translation.original")
                     }
                     if showsAccount {

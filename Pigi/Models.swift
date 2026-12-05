@@ -49,6 +49,14 @@ struct Mail: Identifiable, Hashable, Codable {
     var unsubKind: String? = nil
     var labels: [String]? = nil
     var signatureStatus: String? = nil
+    /// The mail's own To header; nil when the engine has none stored.
+    var recipients: String? = nil
+
+    /// Detail-header recipient text, or nil to hide the line.
+    var recipientLine: String? {
+        guard let text = recipients?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return "收件人:\(text)"
+    }
 }
 
 /// What the sidebar has selected: every mailbox merged, or a single one.

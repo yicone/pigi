@@ -38,8 +38,10 @@ public struct ArchiveItem {
     public let code: String?
     public let unsubKind: String?
     public let labels: String?
+    /// The stored To header, as the mail itself addressed it.
+    public let toAddr: String?
 
-    public init(account: String, id: String, date: Int, subject: String?, fromName: String?, fromEmail: String?, snippet: String?, unread: Int, starred: Int, status: String, seq: Int, code: String?, unsubKind: String?, labels: String? = nil) {
+    public init(account: String, id: String, date: Int, subject: String?, fromName: String?, fromEmail: String?, snippet: String?, unread: Int, starred: Int, status: String, seq: Int, code: String?, unsubKind: String?, labels: String? = nil, toAddr: String? = nil) {
         self.account = account
         self.id = id
         self.date = date
@@ -54,6 +56,7 @@ public struct ArchiveItem {
         self.code = code
         self.unsubKind = unsubKind
         self.labels = labels
+        self.toAddr = toAddr
     }
 }
 

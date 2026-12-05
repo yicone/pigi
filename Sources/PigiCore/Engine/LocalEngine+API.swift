@@ -1,14 +1,15 @@
 import Foundation
 
 extension LocalEngine {
-    private static let listColumns = "account,id,date,subject,from_name,from_email,snippet,unread,starred,status,seq,code,unsub_kind,labels"
+    private static let listColumns = "account,id,date,subject,from_name,from_email,snippet,unread,starred,status,seq,code,unsub_kind,labels,to_addr"
 
     private func item(_ r: SQLRow) -> ArchiveItem {
         ArchiveItem(
             account: r["account"]?.text ?? "", id: r["id"]?.text ?? "", date: r["date"]?.int ?? 0,
             subject: r["subject"]?.text, fromName: r["from_name"]?.text, fromEmail: r["from_email"]?.text,
             snippet: r["snippet"]?.text, unread: r["unread"]?.int ?? 0, starred: r["starred"]?.int ?? 0,
-            status: r["status"]?.text ?? "inbox", seq: r["seq"]?.int ?? 0, code: r["code"]?.text, unsubKind: r["unsub_kind"]?.text, labels: r["labels"]?.text)
+            status: r["status"]?.text ?? "inbox", seq: r["seq"]?.int ?? 0, code: r["code"]?.text, unsubKind: r["unsub_kind"]?.text, labels: r["labels"]?.text,
+            toAddr: r["to_addr"]?.text)
     }
 
     // MARK: reading

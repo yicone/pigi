@@ -23,7 +23,7 @@ enum ArchiveSettings {
         set { UserDefaults.standard.set(newValue, forKey: "archiveCursorWindow") }
     }
     /// Bumped when the archive items gain fields, so one full pull refreshes what is cached.
-    static let schema = 3
+    static let schema = 4
     static var cursorSchema: Int {
         get { UserDefaults.standard.integer(forKey: "archiveCursorSchema") }
         set { UserDefaults.standard.set(newValue, forKey: "archiveCursorSchema") }
@@ -50,7 +50,22 @@ extension ArchiveItem {
             isHTML: false,
             code: code,
             unsubKind: unsubKind,
-            labels: labels.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) }
+            labels: labels.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) },
+            recipients: toAddr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
         )
+    }
+}
+
+extension Mail {
+    /// Takes the list fields a pull may change on an already cached mail; returns whether any differed.
+    mutating func mergeListFields(from fresh: Mail) -> Bool {
+        guard isUnread != fresh.isUnread || isStarred != fresh.isStarred || code != fresh.code
+            || unsubKind != fresh.unsubKind || recipients != fresh.recipients else { return false }
+        isUnread = fresh.isUnread
+        isStarred = fresh.isStarred
+        code = fresh.code
+        unsubKind = fresh.unsubKind
+        recipients = fresh.recipients
+        return true
     }
 }

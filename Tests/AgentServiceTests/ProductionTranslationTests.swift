@@ -105,7 +105,7 @@ final class ProductionFixture {
          suite: String = "production-translation-" + UUID().uuidString,
          failingSeeding: Bool = false) async throws {
         self.suite = suite
-        defaults = UserDefaults(suiteName: suite)!
+        defaults = MemoryPreferences()
         configStore = TranslationConfigStore(defaults: defaults)
         privacy = TranslationPrivacySettings(defaults: defaults)
         do {
@@ -136,7 +136,7 @@ final class ProductionFixture {
     }
 }
 
-final class ProductionTranslationTests: IsolatedPreferencesTestCase {
+final class ProductionTranslationTests: SyntheticPreferencesTestCase {
     @MainActor
     func testEmptyVisibleContentDoesNotSendOrWriteCache() async throws {
         let fixture = try await ProductionFixture()

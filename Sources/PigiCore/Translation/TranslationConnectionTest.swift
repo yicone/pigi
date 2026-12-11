@@ -33,6 +33,8 @@ public enum TranslationConnectionTest {
             "服务地址无效,需要 http 或 https 地址。"
         case .misaligned:
             "服务返回的条数和发送的对不上。"
+        case .rateLimited:
+            "翻译服务请求过多(HTTP 429)，请稍后重试。"
         case .timeout:
             "连接超时,请检查网络或调大请求超时。"
         case .network(let detail):

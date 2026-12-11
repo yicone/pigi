@@ -16,7 +16,7 @@ private extension LocalEngine {
     }
 }
 
-final class TranslationPrivacyTests: IsolatedPreferencesTestCase {
+final class TranslationPrivacyTests: SyntheticPreferencesTestCase {
     private let value = CachedTranslation(subject: "主题", body: "正文")
     private func key(account: String = "a@example.invalid", mail: String = "same", hash: String = "body1",
                      model: String = "m", prompt: Int = 1, language: String = "zh-Hans") -> TranslationCacheKey {

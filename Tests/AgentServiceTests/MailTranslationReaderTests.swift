@@ -2,7 +2,7 @@ import XCTest
 @testable import PigiCore
 
 @MainActor
-final class MailTranslationReaderTests: IsolatedPreferencesTestCase {
+final class MailTranslationReaderTests: SyntheticPreferencesTestCase {
     private let account = "a@example.invalid"
     private let mailID = "one"
 

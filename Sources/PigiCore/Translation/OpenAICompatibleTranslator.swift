@@ -93,6 +93,9 @@ public struct OpenAICompatibleTranslator: SegmentTranslator, MailTextTranslator 
         guard (200..<300).contains(response.statusCode) else {
             let message = Self.errorMessage(from: data, status: response.statusCode, key: key)
             log.error("translation failed status=\(response.statusCode) segments=\(segments.count)")
+            if response.statusCode == 429 {
+                throw TranslationError.rateLimited(retryAfter: Self.retryAfter(response.value(forHTTPHeaderField: "Retry-After")))
+            }
             throw TranslationError.http(status: response.statusCode, message: message)
         }
         log.info("translation ok status=\(response.statusCode) segments=\(segments.count) ms=\(Int(Date().timeIntervalSince(started) * 1000))")
@@ -111,6 +114,17 @@ public struct OpenAICompatibleTranslator: SegmentTranslator, MailTextTranslator 
         return String(decoding: try JSONEncoder().encode(result.map {
             TranslationItem(i: $0.id, t: $0.text)
         }), as: UTF8.self)
+    }
+
+    /// Retry-After accepts either delay-seconds or an RFC 9110 HTTP-date.
+    static func retryAfter(_ value: String?, now: Date = Date()) -> TimeInterval? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if let seconds = Double(value), seconds.isFinite, seconds >= 0 { return seconds }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value).map { max(0, $0.timeIntervalSince(now)) }
     }
 
     private static func map(_ error: URLError) -> TranslationError {

@@ -816,7 +816,11 @@ final class AppState {
                 confirm: { sending, skipped in
                     await self.askListTranslation(sending: sending, skipped: skipped)
                 },
-                isCurrent: { self.listTranslationGeneration == generation })
+                isCurrent: { self.listTranslationGeneration == generation },
+                isRowCurrent: { row in
+                    self.mails.contains { $0.id == row.id && $0.accountID == row.accountID
+                        && $0.subject == row.subject && $0.snippet == row.snippet }
+                })
             guard !Task.isCancelled, self.listTranslationGeneration == generation else { return }
             self.applyListTranslation(outcome)
         }
@@ -872,6 +876,7 @@ final class AppState {
         switch outcome.status {
         case .completed:
             for (id, value) in outcome.translations { listTranslations[id] = value }
+            if outcome.failure != nil { showToast("部分邮件没有译成，仍显示原文") }
         case .failed:
             showToast("没有译成，列表仍显示原文")
         case .cancelled:

@@ -81,19 +81,19 @@ enum ListTranslationQuantities {
                 let rest = before.dropLast(unit.count)
                 return unit.first?.isASCII != true || unit.first?.isLetter != true || rest.last?.isLetter != true
             }
-            let suffix = units.first { unit in
-                guard after.hasPrefix(unit) else { return false }
-                return unit.last?.isASCII != true || unit.last?.isLetter != true || after.dropFirst(unit.count).first?.isASCII != true || after.dropFirst(unit.count).first?.isLetter != true
-            }
+            let token = unitToken(in: after)
+            // Lookup the COMPLETE token. kg/s, m², 公斤力, etc. must not collapse to a
+            // recognised prefix. Only explicitly supported complete units may be cached.
+            let suffix = token.isEmpty ? nil : unitAliases[String(token)]
+            if !token.isEmpty && suffix == nil { return nil }
+            let remainder = after.dropFirst(token.count).drop(while: { $0.isWhitespace })
+            // Whitespace does not legitimise an unknown compound (kg / s, m ^ 2).
+            if let first = remainder.first,
+               "/\\^*·⋅×_−-([{（【「『".contains(first) || first.unicodeScalars.contains(where: CharacterSet.symbols.contains)
+                    || (first.isNumber && !first.isASCII) { return nil }
             // Unknown ASCII prefixes are unsupported notation, not a reason to discard digits.
             if preceding?.isASCII == true, preceding?.isLetter == true, prefix == nil { return nil }
-            // Unknown suffixes in ANY script (including 磅/吨), or symbols such as ℓ,
-            // are uncertainty. Never reduce them to a unitless quantity.
-            if suffix == nil, let first = after.first,
-               (first.isLetter || first.unicodeScalars.contains(where: CharacterSet.symbols.contains)) {
-                return nil
-            }
-            let identities = [prefix, suffix].compactMap { $0.flatMap { unitAliases[$0] } }
+            let identities = [prefix.flatMap { unitAliases[$0] }, suffix].compactMap { $0 }
             guard Set(identities).count <= 1 else { return nil }
             // Detect unrecognised currency symbols; don't reduce them to a unitless number.
             if prefix == nil, before.last?.unicodeScalars.contains(where: CharacterSet.symbols.contains) == true { return nil }
@@ -101,6 +101,27 @@ enum ListTranslationQuantities {
             result[quantity, default: 0] += 1
         }
         return result
+    }
+
+    /// Whitespace and sentence punctuation delimit a unit. Everything else, including
+    /// Unicode powers/marks and operators, belongs to the token and must be recognised whole.
+    private static func unitToken(in text: String) -> Substring {
+        var end = text.startIndex
+        // Only sentence/list terminators delimit a unit. Other punctuation (including
+        // #, &, quotes, colon and opening brackets) may be unsupported notation: retain it.
+        // Width normalisation also produces the halfwidth ideographic punctuation ｡ and ､.
+        let terminators = ",;!?，。；！？、｡､)]}）】」』"
+        while end < text.endIndex {
+            let character = text[end]
+            if character.isWhitespace || terminators.contains(character) { break }
+            if character == "." {
+                let next = text.index(after: end)
+                // A terminal sentence period is safe; kg.s is an unsupported compound.
+                if next == text.endIndex || text[next].isWhitespace || terminators.contains(text[next]) { break }
+            }
+            end = text.index(after: end)
+        }
+        return text[..<end]
     }
 
     private static func decimal(_ raw: String, format: Format) -> String? {

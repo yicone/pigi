@@ -107,6 +107,52 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         }
     }
 
+    func testCompleteUnitTokensRejectUnknownCompoundsPowersAndSymbolContinuations() {
+        for unit in ["kg/s", "kg/h", "kg / s", "m²", "m³", "m^2", "m ** 2", "m ²", "m₂", "kg⁻¹", "kg·m", "kg.s", "kg#s", "kg&s", "kg:s", "kg(s)", "kg (s)", "公斤力", "mμ", "GB/s²"] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: "Value 20" + unit, translation: "数值 20" + unit), unit)
+        }
+        for (source, translated) in [("Flow 20kg/s", "流量 20kg/h"), ("Area 20m²", "面积 20m³"),
+                                     ("Weight 20kg", "重量 20kg/s"), ("Length 20m", "长度 20m³")] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), source)
+        }
+        for (source, translated) in [("Weight 20kg.", "重量 20公斤。"), ("Speed 20GB/s", "速度 20GB/s"),
+                                     ("Weight (20kg)", "重量（20公斤）"), ("Enable 2FA", "启用 2FA")] {
+            XCTAssertTrue(ListTranslationQuantities.matches(source: source, translation: translated), source)
+        }
+    }
+
+    func testCompoundUnitCounterexamplesNeverReturnOrCache() async throws {
+        let pairs = [("Flow 20kg/s", "流量 20kg/h"), ("Area 20m²", "面积 20m³"),
+                     ("Weight 20kg", "重量 20kg/s"), ("Length 20m", "长度 20m³"),
+                     ("Speed 20GB/s", "速度 20GB/s")]
+        let rows = pairs.enumerated().map { row("compound-\($0.offset)", $0.element.0, "") }
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs)), confirm: { _, _ in true })
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < 4 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+    }
+
+    func testPrefixValidatorCacheVersionIsNotReused() async throws {
+        let item = row("prefix-legacy", "Length 20m", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v2:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let key = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "长度 20m³", body: ""), for: try await cache.begin(key), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "长度 20米"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "长度 20米")
+    }
+
     func testPreviousQuantityValidatorCacheVersionIsNotReused() async throws {
         let item = row("legacy-quantities", "Weight 20kg", "")
         let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v1:language-v2\n" + item.subject, body: item.snippet, isHTML: false)

@@ -73,8 +73,8 @@ enum ListTranslationQuantities {
             let endsToken = identifierEnd.map { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) } ?? true
             if rawNumber == "2", following.hasPrefix("FA"), beginsToken, endsToken { continue }
             guard let value = decimal(rawNumber, format: format) else { return nil }
-            let before = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespaces)
-            let after = ns.substring(from: NSMaxRange(match.range)).trimmingCharacters(in: .whitespaces)
+            let before = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+            let after = ns.substring(from: NSMaxRange(match.range)).trimmingCharacters(in: .whitespacesAndNewlines)
             let prefix = units.first { unit in
                 guard currencyUnits.contains(unitAliases[unit]!), before.hasSuffix(unit) else { return false }
                 // Don't read the last 'm' in a preceding English word as metres.
@@ -86,11 +86,6 @@ enum ListTranslationQuantities {
             // recognised prefix. Only explicitly supported complete units may be cached.
             let suffix = token.isEmpty ? nil : unitAliases[String(token)]
             if !token.isEmpty && suffix == nil { return nil }
-            let remainder = after.dropFirst(token.count).drop(while: { $0.isWhitespace })
-            // Whitespace does not legitimise an unknown compound (kg / s, m ^ 2).
-            if let first = remainder.first,
-               "/\\^*·⋅×_−-([{（【「『".contains(first) || first.unicodeScalars.contains(where: CharacterSet.symbols.contains)
-                    || (first.isNumber && !first.isASCII) { return nil }
             // Unknown ASCII prefixes are unsupported notation, not a reason to discard digits.
             if preceding?.isASCII == true, preceding?.isLetter == true, prefix == nil { return nil }
             let identities = [prefix.flatMap { unitAliases[$0] }, suffix].compactMap { $0 }
@@ -103,23 +98,41 @@ enum ListTranslationQuantities {
         return result
     }
 
-    /// Whitespace and sentence punctuation delimit a unit. Everything else, including
-    /// Unicode powers/marks and operators, belongs to the token and must be recognised whole.
+    private enum UnitCharacter { case whitespace, terminator, word, notation }
+
+    /// One classification for both attached and whitespace-separated notation. Anything
+    /// outside ordinary prose/digits and explicit safe boundaries is unknown notation.
+    private static func unitCharacter(in text: String, at index: String.Index) -> UnitCharacter {
+        let character = text[index]
+        if character.isWhitespace { return .whitespace }
+        // Width normalisation also produces halfwidth ideographic punctuation ｡ and ､.
+        let terminators = ",;!?，。；！？、｡､)]}）】」』"
+        if terminators.contains(character) { return .terminator }
+        if character == "." {
+            let next = text.index(after: index)
+            if next == text.endIndex || text[next].isWhitespace || terminators.contains(text[next]) { return .terminator }
+        }
+        if character.isLetter || (character.isASCII && character.isNumber) { return .word }
+        return .notation
+    }
+
+    /// Whitespace can end a unit before ordinary prose or another quantity. It cannot
+    /// detach unknown punctuation/symbols/powers: kg#s and kg # s both stay unsupported.
     private static func unitToken(in text: String) -> Substring {
         var end = text.startIndex
-        // Only sentence/list terminators delimit a unit. Other punctuation (including
-        // #, &, quotes, colon and opening brackets) may be unsupported notation: retain it.
-        // Width normalisation also produces the halfwidth ideographic punctuation ｡ and ､.
-        let terminators = ",;!?，。；！？、｡､)]}）】」』"
         while end < text.endIndex {
-            let character = text[end]
-            if character.isWhitespace || terminators.contains(character) { break }
-            if character == "." {
-                let next = text.index(after: end)
-                // A terminal sentence period is safe; kg.s is an unsupported compound.
-                if next == text.endIndex || text[next].isWhitespace || terminators.contains(text[next]) { break }
+            switch unitCharacter(in: text, at: end) {
+            case .terminator:
+                return text[..<end]
+            case .whitespace:
+                var next = end
+                while next < text.endIndex && text[next].isWhitespace { next = text.index(after: next) }
+                guard next < text.endIndex, unitCharacter(in: text, at: next) == .notation else { return text[..<end] }
+                // Keep the whitespace AND notation in the token; exact unit lookup rejects it.
+                end = text.index(after: next)
+            case .word, .notation:
+                end = text.index(after: end)
             }
-            end = text.index(after: end)
         }
         return text[..<end]
     }

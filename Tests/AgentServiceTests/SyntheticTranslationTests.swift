@@ -180,6 +180,62 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         }
     }
 
+    func testUnicodeLetterPowersAreNotationBeforeOrdinaryWords() {
+        let markers = ["ⁿ", "ᵐ", "ₙ", "ᵢ", "ʰ", "ᵃ", "ᶜ", "\u{1E030}", "ª", "º", "𝐧", "K", "ⓝ", "Ⅰ", "\u{0302}"]
+        for marker in markers {
+            for separator in ["", " ", "\t", "\n", "\u{00a0}", "\u{202f}"] {
+                for numberUnitGap in ["", "\n"] {
+                    let source = "Weight 20" + numberUnitGap + "kg" + separator + marker
+                    XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: source), source)
+                    XCTAssertFalse(ListTranslationQuantities.matches(source: "Weight 20kg", translation: "重量 20kg" + separator + marker), marker)
+                }
+            }
+        }
+        for text in ["Weight 20kg delivered", "Weight 20kg reçu", "Weight 20kg e\u{0301}tait"] {
+            XCTAssertTrue(ListTranslationQuantities.matches(source: text, translation: "重量 20公斤 已送达"), text)
+        }
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Temperature 20°C", translation: "温度 20℃"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Weight ２０ｋｇ", translation: "重量 20公斤"))
+    }
+
+    func testLetterPowersNeverReturnOrCacheOnSourceOrResponsePaths() async throws {
+        let pairs = [("Weight 20kg ⁿ", "重量 20kg ᵐ"), ("Weight 20kg", "重量 20kg ⁿ"),
+                     ("Attached 20kgⁿ", "重量 20kgᵐ"), ("Newline 20kg\nⁿ", "重量 20kg\nᵐ"),
+                     ("Gap 20\nkg ⁿ", "重量 20\nkg ᵐ"), ("Response 20kg", "重量 20kg\nᵐ"),
+                     ("Subscript 20kg ₙ", "重量 20kg ᵢ"), ("Modifier 20kg", "重量 20kg ʰ"),
+                     ("Good weight 20kg", "重量 20公斤")]
+        let rows = pairs.enumerated().map { row("letter-power-\($0.offset)", $0.element.0, "") }
+        let fake = SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs))
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: fake, confirm: { _, _ in true })
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < pairs.count - 1 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+        let calls = await fake.calls.flatMap { $0.map(\.text) }
+        for sourceIndex in [0, 2, 3, 4, 6] { XCTAssertFalse(calls.contains(pairs[sourceIndex].0), "unsupported source was sent") }
+        for responseIndex in [1, 5, 7] { XCTAssertTrue(calls.contains(pairs[responseIndex].0), "response validation was not exercised") }
+    }
+
+    func testPreviousLetterPowerValidatorCacheVersionIsNotReused() async throws {
+        let item = row("letter-power-legacy", "Weight 20kg", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v4:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let key = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "重量 20kg ⁿ", body: ""), for: try await cache.begin(key), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "重量 20公斤"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "重量 20公斤")
+    }
+
     func testPreviousSpacedNotationValidatorCacheVersionIsNotReused() async throws {
         let item = row("spaced-legacy", "Weight 20kg", "")
         let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v3:language-v2\n" + item.subject, body: item.snippet, isHTML: false)

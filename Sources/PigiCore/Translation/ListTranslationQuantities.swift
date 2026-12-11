@@ -51,7 +51,13 @@ enum ListTranslationQuantities {
     private static let currencyUnits: Set<String> = ["USD", "EUR", "GBP", "yen-or-yuan", "CNY", "JPY", "CAD", "AUD", "CHF", "SGD", "HKD", "NZD", "KRW", "INR"]
 
     private static func quantities(_ raw: String, format: Format) -> [Quantity: Int]? {
-        let text = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
+        // Fold only fullwidth ASCII and ideographic space. ICU width transforms can
+        // canonically erase letterlike symbols (K -> K) before notation classification.
+        let text = String(String.UnicodeScalarView(raw.unicodeScalars.map { scalar in
+            if (0xFF01...0xFF5E).contains(scalar.value) { return UnicodeScalar(scalar.value - 0xFEE0)! }
+            if scalar.value == 0x3000 { return UnicodeScalar(0x20)! }
+            return scalar
+        }))
         // Unsupported scientific notation and spaced signs are uncertain, never truncated.
         if text.range(of: #"[0-9](?:\.[0-9]+)?[eE][+−-]?[0-9]+|[+−-]\s+[0-9]"#, options: .regularExpression) != nil { return nil }
         // Unhandled numeral systems cannot be silently ignored.
@@ -74,7 +80,11 @@ enum ListTranslationQuantities {
             if rawNumber == "2", following.hasPrefix("FA"), beginsToken, endsToken { continue }
             guard let value = decimal(rawNumber, format: format) else { return nil }
             let before = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
-            let after = ns.substring(from: NSMaxRange(match.range)).trimmingCharacters(in: .whitespacesAndNewlines)
+            var start = following.startIndex
+            while start < following.endIndex && unitCharacter(in: following, at: start) == .whitespace {
+                start = following.index(after: start)
+            }
+            let after = String(following[start...])
             let prefix = units.first { unit in
                 guard currencyUnits.contains(unitAliases[unit]!), before.hasSuffix(unit) else { return false }
                 // Don't read the last 'm' in a preceding English word as metres.
@@ -104,6 +114,19 @@ enum ListTranslationQuantities {
     /// outside ordinary prose/digits and explicit safe boundaries is unknown notation.
     private static func unitCharacter(in text: String, at index: String.Index) -> UnitCharacter {
         let character = text[index]
+        let original = String(character)
+        let canonical = original.precomposedStringWithCanonicalMapping
+        let notation = original.unicodeScalars.contains { scalar in
+            return (0x2070...0x209F).contains(scalar.value) // superscripts/subscripts
+                || (0x2100...0x214F).contains(scalar.value) // letterlike symbols, before NFC
+                || scalar.properties.isMath
+                || [.modifierLetter, .modifierSymbol, .letterNumber, .otherNumber].contains(scalar.properties.generalCategory)
+        } || canonical.unicodeScalars.contains {
+            [.nonspacingMark, .spacingMark, .enclosingMark].contains($0.properties.generalCategory)
+        }
+        // Check marks BEFORE isWhitespace: a combining mark can attach to a space.
+        // Canonical composition keeps ordinary accented prose such as e + acute valid.
+        if notation { return .notation }
         if character.isWhitespace { return .whitespace }
         // Width normalisation also produces halfwidth ideographic punctuation ｡ and ､.
         let terminators = ",;!?，。；！？、｡､)]}）】」』"
@@ -111,6 +134,11 @@ enum ListTranslationQuantities {
         if character == "." {
             let next = text.index(after: index)
             if next == text.endIndex || text[next].isWhitespace || terminators.contains(text[next]) { return .terminator }
+        }
+        // Compatibility presentations are detected for abstention, never folded into
+        // ordinary letters. Pure Unicode whitespace was already handled above.
+        if canonical.decomposedStringWithCompatibilityMapping != canonical.decomposedStringWithCanonicalMapping {
+            return .notation
         }
         if character.isLetter || (character.isASCII && character.isNumber) { return .word }
         return .notation
@@ -126,7 +154,7 @@ enum ListTranslationQuantities {
                 return text[..<end]
             case .whitespace:
                 var next = end
-                while next < text.endIndex && text[next].isWhitespace { next = text.index(after: next) }
+                while next < text.endIndex && unitCharacter(in: text, at: next) == .whitespace { next = text.index(after: next) }
                 guard next < text.endIndex, unitCharacter(in: text, at: next) == .notation else { return text[..<end] }
                 // Keep the whitespace AND notation in the token; exact unit lookup rejects it.
                 end = text.index(after: next)

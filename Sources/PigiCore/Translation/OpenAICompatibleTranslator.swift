@@ -98,8 +98,9 @@ public struct OpenAICompatibleTranslator: SegmentTranslator, MailTextTranslator 
             }
             throw TranslationError.http(status: response.statusCode, message: message)
         }
+        let decoded = try Self.decodeSegments(from: data, matching: segments)
         log.info("translation ok status=\(response.statusCode) segments=\(segments.count) ms=\(Int(Date().timeIntervalSince(started) * 1000))")
-        return try Self.decodeSegments(from: data, matching: segments)
+        return decoded
     }
 
     /// Adapt the document pipeline to the same configured HTTP client. Its

@@ -2,7 +2,7 @@ import XCTest
 @testable import PigiCore
 
 @MainActor
-final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
+final class ListBatchTranslationTests: SyntheticPreferencesTestCase {
     private let chinese = "这是一封中文邮件，请查看附件并回复，谢谢。"
 
     func testVisibleBoundaryDropsOffscreenAndRowsOutsideTheCurrentList() {
@@ -144,13 +144,16 @@ final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
                 return true
             })
         XCTAssertEqual(outcome.status, .completed)
-        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.requestCount, 2)
         XCTAssertEqual(outcome.translations[both.id]?.subject, "译:" + both.subject)
         XCTAssertEqual(outcome.translations[both.id]?.snippet, "译:" + both.snippet)
         XCTAssertEqual(outcome.translations[subjectOnly.id]?.subject, "译:" + subjectOnly.subject)
         XCTAssertEqual(outcome.translations[subjectOnly.id]?.snippet, chinese)
         let sent = translator.calls.flatMap { $0.map(\.text) }
-        XCTAssertEqual(sent, [both.subject, both.snippet, subjectOnly.subject])
+        XCTAssertEqual(Set(sent), Set([both.subject, both.snippet, subjectOnly.subject]))
+        XCTAssertEqual(translator.calls.count, 2)
+        XCTAssertTrue(translator.calls.contains { $0.map(\.text) == [both.subject, both.snippet] })
+        XCTAssertTrue(translator.calls.contains { $0.map(\.text) == [subjectOnly.subject] })
         XCTAssertFalse(sent.contains(chinese))
         XCTAssertFalse(sent.contains(both.accountID))
         XCTAssertEqual(indexed, originals.map { $0.subject + "\n" + $0.snippet })
@@ -177,7 +180,7 @@ final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
         let failing = RecordingTranslator()
         failing.error = .http(status: 503, message: "unavailable")
         let failedCache = SQLiteTranslationCache(path: ":memory:")
-        let failed = await ListBatchTranslator().run(
+        let failed = await ListBatchTranslator(maxRetries: 0).run(
             rows: [sample], policy: FixedPolicy(decisions: [sample.accountID: .allowed]), configuration: config,
             cache: failedCache, translator: failing, confirm: { _, _ in true })
         XCTAssertEqual(failed.status, .failed)
@@ -284,7 +287,7 @@ final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
         XCTAssertEqual(outcome.translations[sample.id]?.snippet, "世界")
     }
 
-    func testBatchWriteFailureAndCancellationLeaveNoPartialCache() async throws {
+    func testRowWriteFailureAndCancellationPreserveExistingCacheHits() async throws {
         let kept = row("kept", subject: "Keep me", snippet: "Existing")
         let first = row("first", subject: "Hello first", snippet: "World first")
         let second = row("second", subject: "Hello second", snippet: "World second")
@@ -301,10 +304,9 @@ final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
             let outcome = await ListBatchTranslator().run(
                 rows: [first, second], policy: FixedPolicy(decisions: [first.accountID: .allowed]), configuration: config,
                 cache: cache, translator: RecordingTranslator(), confirm: { _, _ in true })
-            let failed = if case .errorAfterInserts = fault { true } else { false }
-            XCTAssertEqual(outcome.status, failed ? .failed : .cancelled)
+            XCTAssertEqual(outcome.status, .completed)
             XCTAssertEqual(outcome.requestCount, 1)
-            XCTAssertTrue(outcome.translations.isEmpty)
+            XCTAssertEqual(outcome.translations[first.id]?.subject, oldFirst.subject)
             let keptHit = try await cache.get(keptKey)
             let firstHit = try await cache.get(firstKey)
             let secondHit = try await cache.get(ListTranslationCache.key(row: second, configuration: config))
@@ -325,9 +327,9 @@ final class ListBatchTranslationTests: IsolatedPreferencesTestCase {
             let outcome = await ListBatchTranslator().run(
                 rows: rows, policy: FixedPolicy(decisions: [rows[0].accountID: .allowed]), configuration: config,
                 cache: cache, translator: RecordingTranslator(), confirm: { _, _ in true })
-            XCTAssertEqual(outcome.status, cancel ? .cancelled : .failed)
+            XCTAssertEqual(outcome.status, .completed)
             XCTAssertEqual(outcome.requestCount, 1)
-            XCTAssertTrue(outcome.translations.isEmpty)
+            XCTAssertEqual(outcome.translations[rows[0].id]?.subject, prior.subject)
             let rowPuts = await cache.rowPuts
             let batchPuts = await cache.batchPuts
             XCTAssertEqual(rowPuts, 0)
@@ -393,10 +395,15 @@ private final class RecordingTranslator: SegmentTranslator, @unchecked Sendable 
     private var stored: [[TranslationSegment]] = []
     var error: TranslationError?
     var replacement: [TranslationSegment]?
-    var calls: [[TranslationSegment]] { stored }
+    private let lock = NSLock()
+    var calls: [[TranslationSegment]] { lock.lock(); defer { lock.unlock() }; return stored }
+
+    private func record(_ segments: [TranslationSegment]) {
+        lock.lock(); defer { lock.unlock() }; stored.append(segments)
+    }
 
     func translate(_ segments: [TranslationSegment]) async throws -> [TranslationSegment] {
-        stored.append(segments)
+        record(segments)
         if let error { throw error }
         if let replacement { return replacement }
         return segments.map { TranslationSegment(id: $0.id, text: "译:" + $0.text) }

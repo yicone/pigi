@@ -1,0 +1,223 @@
+import Foundation
+import NaturalLanguage
+
+/// A conservative, local data guard, NOT semantic verification. Compare complete decimal strings
+/// and adjacent currency/unit identities per field. Unknown notation abstains instead of guessing.
+enum ListTranslationQuantities {
+    private struct Quantity: Hashable {
+        let value: String
+        let unit: String
+    }
+
+    static func matches(source: String, translation: String) -> Bool {
+        let locale = sourceFormat(source)
+        guard let original = quantities(source, format: locale),
+              let translated = quantities(translation, format: locale) else { return false }
+        return original == translated
+    }
+
+    private enum Format { case decimalPoint, decimalComma, unknown }
+
+    private static func sourceFormat(_ text: String) -> Format {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 2).sorted { $0.value > $1.value }
+        guard let (language, confidence) = hypotheses.first, confidence >= 0.60,
+              confidence - (hypotheses.dropFirst().first?.value ?? 0) >= 0.30 else { return .unknown }
+        switch language {
+        case .german, .french, .spanish, .italian, .portuguese: return .decimalComma
+        case .english, .simplifiedChinese, .traditionalChinese, .japanese: return .decimalPoint
+        default: return .unknown
+        }
+    }
+
+    private static let unitAliases: [String: String] = [
+        "$": "USD", "US$": "USD", "USD": "USD", "美元": "USD", "美金": "USD",
+        "€": "EUR", "EUR": "EUR", "Euro": "EUR", "euro": "EUR", "euros": "EUR", "欧元": "EUR", "歐元": "EUR",
+        "£": "GBP", "GBP": "GBP", "英镑": "GBP", "英鎊": "GBP",
+        "¥": "yen-or-yuan", "￥": "yen-or-yuan", "CNY": "CNY", "人民币": "CNY", "人民幣": "CNY", "元": "CNY",
+        "JPY": "JPY", "日元": "JPY", "日圓": "JPY", "CAD": "CAD", "AUD": "AUD", "CHF": "CHF",
+        "SGD": "SGD", "新加坡元": "SGD", "HKD": "HKD", "港元": "HKD", "NZD": "NZD", "KRW": "KRW", "INR": "INR",
+        "%": "%", "％": "%", "percent": "%", "折": "折",
+        "kg": "kg", "kilograms": "kg", "千克": "kg", "公斤": "kg",
+        "g": "g", "grams": "g", "克": "g", "mg": "mg", "毫克": "mg",
+        "km": "km", "公里": "km", "千米": "km", "m": "m", "米": "m", "cm": "cm", "厘米": "cm",
+        "GB": "GB", "MB": "MB", "TB": "TB", "KB": "KB", "GB/s": "GB/s", "Mbps": "Mbps",
+        "hours": "hour", "hour": "hour", "小时": "hour", "小時": "hour",
+        "days": "day", "day": "day", "天": "day", "months": "month", "month": "month", "个月": "month", "月": "month",
+        "years": "year", "year": "year", "年": "year", "°C": "C", "℃": "C", "°F": "F", "℉": "F"
+    ]
+
+    private static let currencyUnits: Set<String> = ["USD", "EUR", "GBP", "yen-or-yuan", "CNY", "JPY", "CAD", "AUD", "CHF", "SGD", "HKD", "NZD", "KRW", "INR"]
+
+    private static func quantities(_ raw: String, format: Format) -> [Quantity: Int]? {
+        // Fold only fullwidth ASCII and ideographic space. ICU width transforms can
+        // canonically erase letterlike symbols (K -> K) before notation classification.
+        let text = String(String.UnicodeScalarView(raw.unicodeScalars.map { scalar in
+            if (0xFF01...0xFF5E).contains(scalar.value) { return UnicodeScalar(scalar.value - 0xFEE0)! }
+            if scalar.value == 0x3000 { return UnicodeScalar(0x20)! }
+            return scalar
+        }))
+        // Unsupported scientific notation and spaced signs are uncertain, never truncated.
+        if text.range(of: #"[0-9](?:\.[0-9]+)?[eE][+−-]?[0-9]+|[+−-]\s+[0-9]"#, options: .regularExpression) != nil { return nil }
+        // Unhandled numeral systems cannot be silently ignored.
+        if text.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) && !(48...57).contains($0.value) }) { return nil }
+        let numberPattern = #"[+−-]?[0-9]+(?:[.,'’\u00a0\u202f][0-9]+)*"#
+        guard let regex = try? NSRegularExpression(pattern: numberPattern) else { return nil }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        var result: [Quantity: Int] = [:]
+        let units = unitAliases.keys.sorted { $0.count > $1.count }
+        for match in matches {
+            let preceding = ns.substring(to: match.range.location).last
+            let following = ns.substring(from: NSMaxRange(match.range))
+            let rawNumber = ns.substring(with: match.range)
+            // The only confirmed numeric identifier exception is the complete 2FA token.
+            // Chinese prose can follow it, but ASCII token continuations (2FAX/2FA20) cannot.
+            let identifierEnd = following.dropFirst(2).first
+            let beginsToken = preceding.map { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) } ?? true
+            let endsToken = identifierEnd.map { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) } ?? true
+            if rawNumber == "2", following.hasPrefix("FA"), beginsToken, endsToken { continue }
+            guard let value = decimal(rawNumber, format: format) else { return nil }
+            let before = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+            var start = following.startIndex
+            while start < following.endIndex && unitCharacter(in: following, at: start) == .whitespace {
+                start = following.index(after: start)
+            }
+            let after = String(following[start...])
+            let prefix = units.first { unit in
+                guard currencyUnits.contains(unitAliases[unit]!), before.hasSuffix(unit) else { return false }
+                // Don't read the last 'm' in a preceding English word as metres.
+                let rest = before.dropLast(unit.count)
+                return unit.first?.isASCII != true || unit.first?.isLetter != true || rest.last?.isLetter != true
+            }
+            let token = unitToken(in: after)
+            // Lookup the COMPLETE token. kg/s, m², 公斤力, etc. must not collapse to a
+            // recognised prefix. Only explicitly supported complete units may be cached.
+            let suffix = token.isEmpty ? nil : unitAliases[String(token)]
+            if !token.isEmpty && suffix == nil { return nil }
+            // Unknown ASCII prefixes are unsupported notation, not a reason to discard digits.
+            if preceding?.isASCII == true, preceding?.isLetter == true, prefix == nil { return nil }
+            let identities = [prefix.flatMap { unitAliases[$0] }, suffix].compactMap { $0 }
+            guard Set(identities).count <= 1 else { return nil }
+            // Detect unrecognised currency symbols; don't reduce them to a unitless number.
+            if prefix == nil, before.last?.unicodeScalars.contains(where: CharacterSet.symbols.contains) == true { return nil }
+            let quantity = Quantity(value: value, unit: identities.first ?? "")
+            result[quantity, default: 0] += 1
+        }
+        return result
+    }
+
+    private enum UnitCharacter { case whitespace, terminator, word, notation }
+
+    /// One classification for both attached and whitespace-separated notation. Anything
+    /// outside ordinary prose/digits and explicit safe boundaries is unknown notation.
+    private static func unitCharacter(in text: String, at index: String.Index) -> UnitCharacter {
+        let character = text[index]
+        let original = String(character)
+        let canonical = original.precomposedStringWithCanonicalMapping
+        let notation = original.unicodeScalars.contains { scalar in
+            return (0x2070...0x209F).contains(scalar.value) // superscripts/subscripts
+                || (0x2100...0x214F).contains(scalar.value) // letterlike symbols, before NFC
+                || scalar.properties.isMath
+                || [.modifierLetter, .modifierSymbol, .letterNumber, .otherNumber].contains(scalar.properties.generalCategory)
+        } || canonical.unicodeScalars.contains {
+            [.nonspacingMark, .spacingMark, .enclosingMark].contains($0.properties.generalCategory)
+        }
+        // Check marks BEFORE isWhitespace: a combining mark can attach to a space.
+        // Canonical composition keeps ordinary accented prose such as e + acute valid.
+        if notation { return .notation }
+        if character.isWhitespace { return .whitespace }
+        // Width normalisation also produces halfwidth ideographic punctuation ｡ and ､.
+        let terminators = ",;!?，。；！？、｡､)]}）】」』"
+        if terminators.contains(character) { return .terminator }
+        if character == "." {
+            let next = text.index(after: index)
+            if next == text.endIndex || text[next].isWhitespace || terminators.contains(text[next]) { return .terminator }
+        }
+        // Compatibility presentations are detected for abstention, never folded into
+        // ordinary letters. Pure Unicode whitespace was already handled above.
+        if canonical.decomposedStringWithCompatibilityMapping != canonical.decomposedStringWithCanonicalMapping {
+            return .notation
+        }
+        if character.isLetter || (character.isASCII && character.isNumber) { return .word }
+        return .notation
+    }
+
+    /// Whitespace can end a unit before ordinary prose or another quantity. It cannot
+    /// detach unknown punctuation/symbols/powers: kg#s and kg # s both stay unsupported.
+    private static func unitToken(in text: String) -> Substring {
+        var end = text.startIndex
+        while end < text.endIndex {
+            switch unitCharacter(in: text, at: end) {
+            case .terminator:
+                return text[..<end]
+            case .whitespace:
+                var next = end
+                while next < text.endIndex && unitCharacter(in: text, at: next) == .whitespace { next = text.index(after: next) }
+                guard next < text.endIndex, unitCharacter(in: text, at: next) == .notation else { return text[..<end] }
+                // Keep the whitespace AND notation in the token; exact unit lookup rejects it.
+                end = text.index(after: next)
+            case .word, .notation:
+                end = text.index(after: end)
+            }
+        }
+        return text[..<end]
+    }
+
+    private static func decimal(_ raw: String, format: Format) -> String? {
+        var number = raw.replacingOccurrences(of: "−", with: "-")
+        var sign = ""
+        if number.hasPrefix("-") || number.hasPrefix("+") { sign = String(number.removeFirst()) }
+        // Space/apostrophe grouping has one explicit purpose and must be grouped in threes.
+        for separator in ["'", "’", "\u{00a0}", "\u{202f}"] where number.contains(separator) {
+            let groups = number.components(separatedBy: separator)
+            guard let first = groups.first, (1...3).contains(first.count),
+                  groups.dropFirst().allSatisfy({ $0.prefix(while: { $0.isNumber }).count == 3 }) else { return nil }
+            number = groups.joined()
+        }
+        let dots = number.filter { $0 == "." }.count
+        let commas = number.filter { $0 == "," }.count
+        var integer: String
+        var fraction = ""
+        if dots > 0 && commas > 0 {
+            // Both separators specify the notation: 1,299.50 or 1.299,50.
+            let decimalSeparator: Character = number.lastIndex(of: ".")! > number.lastIndex(of: ",")! ? "." : ","
+            let grouping: Character = decimalSeparator == "." ? "," : "."
+            let parts = number.split(separator: decimalSeparator, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[1].isEmpty, parts[1].allSatisfy(\.isNumber),
+                  let parsed = grouped(String(parts[0]), separator: grouping) else { return nil }
+            integer = parsed; fraction = String(parts[1])
+        } else if dots + commas > 0 {
+            let separator: Character = dots > 0 ? "." : ","
+            let parts = number.split(separator: separator, omittingEmptySubsequences: false)
+            if parts.count > 2 {
+                guard format != .unknown,
+                      (format == .decimalPoint ? separator == "," : separator == "."),
+                      let parsed = grouped(number, separator: separator) else { return nil }
+                integer = parsed
+            } else {
+                guard parts.count == 2, !parts[1].isEmpty else { return nil }
+                if parts[1].count == 3 {
+                    guard format != .unknown else { return nil }
+                    if format == .decimalPoint ? separator == "," : separator == "." {
+                        guard let parsed = grouped(number, separator: separator) else { return nil }
+                        integer = parsed
+                    } else { integer = String(parts[0]); fraction = String(parts[1]) }
+                } else { integer = String(parts[0]); fraction = String(parts[1]) }
+            }
+        } else { integer = number }
+        guard integer.allSatisfy(\.isNumber), fraction.allSatisfy(\.isNumber) else { return nil }
+        integer = String(integer.drop(while: { $0 == "0" }))
+        if integer.isEmpty { integer = "0" }
+        while fraction.last == "0" { fraction.removeLast() }
+        return sign + integer + (fraction.isEmpty ? "" : "." + fraction)
+    }
+
+    private static func grouped(_ text: String, separator: Character) -> String? {
+        let groups = text.split(separator: separator, omittingEmptySubsequences: false)
+        guard let first = groups.first, (1...3).contains(first.count), first.allSatisfy(\.isNumber),
+              groups.dropFirst().allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isNumber) }) else { return nil }
+        return groups.joined()
+    }
+}

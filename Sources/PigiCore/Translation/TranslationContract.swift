@@ -47,11 +47,51 @@ public protocol MailTextTranslator: Sendable {
 }
 
 public enum TranslationLanguage {
-    /// A fresh recognizer per call keeps this deterministic and free of shared state.
+    /// Check scripts and foreign spans BEFORE accepting the recognizer's whole-string result.
+    /// Han plus title-cased brands (Proton Unlimited/PDF) can still be Chinese.
     public static func isPrimarilyChinese(_ text: String) -> Bool {
+        let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        let han = letters.filter { isHan($0.value) }
+        guard !han.isEmpty else { return false }
+        for scalar in letters where !isHan(scalar.value) {
+            // Kana, Arabic, Cyrillic and other non-Latin scripts require translation even
+            // when a longer Chinese suffix dominates the whole-string recognizer.
+            guard (0x0041...0x024F).contains(scalar.value) else { return false }
+        }
+        let latinSpans = text.components(separatedBy: CharacterSet.letters.union(.whitespaces).inverted)
+        for span in latinSpans {
+            let words = span.split(whereSeparator: { !$0.isASCII || !$0.isLetter })
+            if words.contains(where: { $0.count > 1 && $0.allSatisfy(\.isLowercase) }) { return false }
+            // Capitalisation alone does not turn an imperative such as PLEASE REVIEW into a brand.
+            if words.count > 1 {
+                let latin = words.joined(separator: " ")
+                let tagger = NLTagger(tagSchemes: [.lexicalClass])
+                tagger.string = latin
+                var foreignGrammar = false
+                tagger.enumerateTags(in: latin.startIndex..<latin.endIndex, unit: .word, scheme: .lexicalClass,
+                                     options: [.omitWhitespace, .omitPunctuation]) { tag, _ in
+                    if let tag, [.verb, .adverb, .pronoun, .determiner, .preposition, .conjunction, .interjection].contains(tag) {
+                        foreignGrammar = true
+                    }
+                    return !foreignGrammar
+                }
+                if foreignGrammar { return false }
+            }
+        }
         let recognizer = NLLanguageRecognizer()
-        recognizer.processString(text)
-        return recognizer.dominantLanguage == .simplifiedChinese || recognizer.dominantLanguage == .traditionalChinese
+        // Removing brands gives the recognizer a fair chance to identify Han-only Japanese.
+        recognizer.processString(String(String.UnicodeScalarView(han)))
+        // Short Kanji compounds such as 注文確認 are ambiguous to the recognizer.
+        // Only a confident Chinese result may suppress a request; uncertainty translates.
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 1)
+        return hypotheses.contains { language, confidence in
+            (language == .simplifiedChinese || language == .traditionalChinese) && confidence >= 0.90
+        }
+    }
+
+    private static func isHan(_ value: UInt32) -> Bool {
+        (0x3400...0x9FFF).contains(value) || (0x20000...0x323AF).contains(value)
+            || (0xF900...0xFAFF).contains(value)
     }
 
     static func shouldTranslate(_ text: String) -> Bool {

@@ -120,11 +120,13 @@ public struct ListBatchOutcome: Sendable, Equatable {
 /// List previews use their own cache mail id so a write cannot delete the whole-mail translation.
 public enum ListTranslationCache {
     public static let mailIDPrefix = "list-preview:"
+    /// List-only contract: row isolation / exact quantities / mixed-script language policy.
+    public static let strategyVersion = "row-v2:quantities-v5:language-v2"
 
     public static func cacheMailID(_ mailID: String) -> String { mailIDPrefix + mailID }
 
     public static func sourceHash(subject: String, snippet: String) -> String {
-        TranslationCacheKey.sourceHash(subject: subject, body: snippet, isHTML: false)
+        TranslationCacheKey.sourceHash(subject: strategyVersion + "\n" + subject, body: snippet, isHTML: false)
     }
 
     public static func key(row: ListTranslationRow, configuration: TranslationConfig) -> TranslationCacheKey {
@@ -165,12 +167,22 @@ public enum ListTranslationDisplay {
     }
 }
 
-/// Translates the subject and snippet of rows the caller already decided are visible.
-/// Nothing is sent until `confirm` returns true. A cancelled confirmation performs no request.
-/// `isCurrent` is the caller's generation check. Once it is false, a finished response is not stored or returned.
+/// Each request contains only one mail's eligible fields. Successful rows commit independently.
+/// `isCurrent` binds the run to the caller's generation; `isRowCurrent` binds each row to its source.
 @MainActor
 public struct ListBatchTranslator {
-    public init() {}
+    public let concurrency: Int
+    public let maxRetries: Int
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
+
+    public init(concurrency: Int = 4, maxRetries: Int = 2,
+                sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
+                    try await Task.sleep(for: .seconds($0))
+                }) {
+        self.concurrency = min(4, max(1, concurrency))
+        self.maxRetries = min(2, max(0, maxRetries))
+        self.sleep = sleep
+    }
 
     public func run(
         rows: [ListTranslationRow],
@@ -179,151 +191,172 @@ public struct ListBatchTranslator {
         cache: any TranslationCache,
         translator: any SegmentTranslator,
         confirm: @escaping @MainActor (_ sending: Int, _ skipped: Int) async -> Bool,
-        isCurrent: (@MainActor () -> Bool)? = nil
+        isCurrent: (@MainActor () -> Bool)? = nil,
+        isRowCurrent: (@MainActor (ListTranslationRow) -> Bool)? = nil
     ) async -> ListBatchOutcome {
+        func current(_ row: ListTranslationRow) -> Bool {
+            !Task.isCancelled && isCurrent?() != false && isRowCurrent?(row) != false
+        }
         var skipped: [ListTranslationSkip] = []
-        var pending: [Pending] = []
+        var pending: [PendingRow] = []
+        var translations: [String: ListRowTranslation] = [:]
         var seen = Set<String>()
+        var failure: TranslationError?
+        var nextID = 1
         for row in rows {
             guard seen.insert(row.id).inserted else { continue }
+            guard current(row) else { continue }
             let permission = policy.permission(forAccount: row.accountID)
             guard permission == .allowed else {
                 skipped.append(ListTranslationSkip(mailID: row.id, accountID: row.accountID, permission: permission))
                 continue
             }
-            let translateSubject = TranslationLanguage.shouldTranslate(row.subject)
-            let translateSnippet = TranslationLanguage.shouldTranslate(row.snippet)
-            guard translateSubject || translateSnippet else { continue }
+            var segments: [TranslationSegment] = []
+            let subjectID = TranslationLanguage.shouldTranslate(row.subject) ? nextID : nil
+            if let subjectID { segments.append(.init(id: subjectID, text: row.subject)); nextID += 1 }
+            let snippetID = TranslationLanguage.shouldTranslate(row.snippet) ? nextID : nil
+            if let snippetID { segments.append(.init(id: snippetID, text: row.snippet)); nextID += 1 }
+            guard !segments.isEmpty else { continue }
             let key = ListTranslationCache.key(row: row, configuration: configuration)
-            let hit: CachedTranslation?
             do {
-                hit = try await cache.get(key)
+                let hit = try await cache.get(key)
+                guard current(row) else { continue }
+                if let hit {
+                    translations[row.id] = .init(subject: hit.subject, snippet: hit.body, sourceHash: key.bodyHash)
+                } else {
+                    // All tickets precede ALL requests. A clear/purge must also invalidate queued rows.
+                    let ticket = try await cache.begin(key)
+                    pending.append(PendingRow(row: row, rowToken: UUID(), key: key, ticket: ticket,
+                                              segments: segments, subjectID: subjectID, snippetID: snippetID))
+                }
             } catch is CancellationError {
-                return ListBatchOutcome(status: .cancelled, skipped: skipped)
+                return .init(status: .cancelled, skipped: skipped)
             } catch {
-                return ListBatchOutcome(status: .failed, skipped: skipped, failure: .network("缓存读取失败"))
-            }
-            let cached = hit.map {
-                ListRowTranslation(subject: $0.subject, snippet: $0.body, sourceHash: key.bodyHash)
-            }
-            pending.append(Pending(row: row, translateSubject: translateSubject, translateSnippet: translateSnippet,
-                                   key: key, cached: cached))
-        }
-
-        let misses = pending.filter { $0.cached == nil }
-        if misses.isEmpty {
-            let translations = Dictionary(uniqueKeysWithValues: pending.compactMap { item -> (String, ListRowTranslation)? in
-                guard let cached = item.cached else { return nil }
-                return (item.row.id, cached)
-            })
-            guard !translations.isEmpty else { return ListBatchOutcome(status: .empty, skipped: skipped) }
-            return ListBatchOutcome(status: .completed, translations: translations, skipped: skipped)
-        }
-
-        let allowed = await confirm(misses.count, skipped.count)
-        if !allowed || Task.isCancelled || isCurrent?() == false {
-            return ListBatchOutcome(status: .cancelled, skipped: skipped)
-        }
-
-        var segments: [TranslationSegment] = []
-        var bindings: [Binding] = []
-        var nextID = 1
-        for item in misses {
-            if item.translateSubject {
-                segments.append(TranslationSegment(id: nextID, text: item.row.subject))
-                bindings.append(Binding(mailID: item.row.id, field: .subject, segmentID: nextID))
-                nextID += 1
-            }
-            if item.translateSnippet {
-                segments.append(TranslationSegment(id: nextID, text: item.row.snippet))
-                bindings.append(Binding(mailID: item.row.id, field: .snippet, segmentID: nextID))
-                nextID += 1
+                failure = .network("缓存读取失败")
             }
         }
-        guard !segments.isEmpty else {
-            return ListBatchOutcome(status: .empty, skipped: skipped)
+        guard !Task.isCancelled, isCurrent?() != false else { return .init(status: .cancelled, skipped: skipped) }
+        if !pending.isEmpty {
+            guard await confirm(pending.count, skipped.count), !Task.isCancelled, isCurrent?() != false else {
+                return .init(status: .cancelled, skipped: skipped)
+            }
         }
+        var requestCount = 0
+        var cancelled = false
+        await withTaskGroup(of: RowResponse.self) { group in
+            var next = 0
+            func enqueue() {
+                guard next < pending.count else { return }
+                let item = pending[next]; next += 1
+                group.addTask { @MainActor in
+                    await translateRow(item, translator: translator, current: { current(item.row) })
+                }
+            }
+            for _ in 0..<min(concurrency, pending.count) { enqueue() }
+            while let response = await group.next() {
+                requestCount += response.requestCount
+                let item = response.item
+                if response.cancelled { cancelled = true }
+                if let error = response.failure { failure = error }
+                if let value = response.value, response.rowToken == item.rowToken,
+                   value.sourceHash == item.key.bodyHash, current(item.row) {
+                    do {
+                        // One atomic row commit, retaining ticket invalidation and cancellation guards.
+                        try await cache.putAll([(CachedTranslation(subject: value.subject, body: value.snippet), item.ticket)], validated: true)
+                        if current(item.row) { translations[item.row.id] = value }
+                    } catch is CancellationError {
+                        cancelled = true
+                    } catch {
+                        failure = .network("缓存写入失败或已失效")
+                    }
+                }
+                if Task.isCancelled || isCurrent?() == false {
+                    cancelled = true
+                    group.cancelAll()
+                } else { enqueue() }
+            }
+        }
+        guard !Task.isCancelled, isCurrent?() != false else {
+            return .init(status: .cancelled, skipped: skipped, requestCount: requestCount)
+        }
+        // Cache hits and earlier responses may have become stale while another row was in flight.
+        translations = translations.filter { id, _ in rows.first(where: { $0.id == id }).map(current) == true }
+        let status: ListBatchOutcome.Status = !translations.isEmpty ? .completed :
+            (cancelled ? .cancelled : (failure != nil ? .failed : .empty))
+        return .init(status: status, translations: translations, skipped: skipped,
+                     requestCount: requestCount, failure: failure)
+    }
 
-        // Take tickets before the request so a clear or purge during the call cannot be overwritten.
-        var tickets: [String: SQLiteTranslationCache.Ticket] = [:]
-        var requested = false
-        let translated: [TranslationSegment]
-        do {
-            for item in misses {
+    private func translateRow(_ item: PendingRow, translator: any SegmentTranslator,
+                              current: @MainActor () -> Bool) async -> RowResponse {
+        var response = RowResponse(item: item, rowToken: item.rowToken)
+        guard ListTranslationQuantities.matches(source: item.row.subject, translation: item.row.subject),
+              ListTranslationQuantities.matches(source: item.row.snippet, translation: item.row.snippet) else {
+            response.failure = .misaligned
+            return response
+        }
+        for attempt in 0...maxRetries {
+            guard current() else { response.cancelled = true; return response }
+            do {
+                response.requestCount += 1
+                let translated = try await translator.translate(item.segments)
                 try Task.checkCancellation()
-                if isCurrent?() == false { throw CancellationError() }
-                tickets[item.row.id] = try await cache.begin(item.key)
+                guard current() else { throw CancellationError() }
+                let byID = Dictionary(translated.map { ($0.id, $0.text) }, uniquingKeysWith: { first, _ in first })
+                guard translated.count == item.segments.count, byID.count == translated.count,
+                      Set(byID.keys) == Set(item.segments.map(\.id)),
+                      item.segments.allSatisfy({ source in
+                          guard let text = byID[source.id], !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                          return ListTranslationQuantities.matches(source: source.text, translation: text)
+                      }) else { throw TranslationError.misaligned }
+                response.value = .init(subject: item.subjectID.flatMap { byID[$0] } ?? item.row.subject,
+                                       snippet: item.snippetID.flatMap { byID[$0] } ?? item.row.snippet,
+                                       sourceHash: item.key.bodyHash)
+                return response
+            } catch is CancellationError {
+                response.cancelled = true; return response
+            } catch {
+                let error = (error as? TranslationError) ?? .network("请求失败")
+                if error == .cancelled { response.cancelled = true; return response }
+                guard attempt < maxRetries, let delay = retryDelay(error, attempt: attempt) else {
+                    response.failure = error; return response
+                }
+                do { try await sleep(delay) }
+                catch { response.cancelled = true; return response }
             }
-            if isCurrent?() == false { throw CancellationError() }
-            requested = true
-            translated = try await translator.translate(segments)
-            try Task.checkCancellation()
-            if isCurrent?() == false { throw CancellationError() }
-        } catch is CancellationError {
-            return ListBatchOutcome(status: .cancelled, skipped: skipped, requestCount: requested ? 1 : 0)
-        } catch let error as TranslationError {
-            if case .cancelled = error {
-                return ListBatchOutcome(status: .cancelled, skipped: skipped, requestCount: requested ? 1 : 0, failure: error)
-            }
-            return ListBatchOutcome(status: .failed, skipped: skipped, requestCount: requested ? 1 : 0, failure: error)
-        } catch {
-            return ListBatchOutcome(status: .failed, skipped: skipped, requestCount: requested ? 1 : 0,
-                                    failure: .network(requested ? "请求失败" : "缓存读取失败"))
         }
+        return response
+    }
 
-        let byID = Dictionary(translated.map { ($0.id, $0.text) }, uniquingKeysWith: { _, latest in latest })
-        guard byID.count == translated.count, Set(byID.keys) == Set(segments.map(\.id)) else {
-            return ListBatchOutcome(status: .failed, skipped: skipped, requestCount: 1, failure: .misaligned)
+    private func retryDelay(_ error: TranslationError, attempt: Int) -> TimeInterval? {
+        let exponential = pow(2, Double(attempt))
+        switch error {
+        case .rateLimited(let retryAfter):
+            // Do not retry earlier than Retry-After. An excessive server delay abandons this row.
+            guard let retryAfter else { return exponential }
+            return retryAfter.isFinite && retryAfter >= 0 && retryAfter <= 60 ? max(exponential, retryAfter) : nil
+        case .timeout, .network: return exponential
+        case .http(let status, _) where status == 429 || (500...599).contains(status): return exponential
+        default: return nil
         }
-
-        var fresh: [String: ListRowTranslation] = [:]
-        for item in misses {
-            let subjectID = bindings.first { $0.mailID == item.row.id && $0.field == .subject }?.segmentID
-            let snippetID = bindings.first { $0.mailID == item.row.id && $0.field == .snippet }?.segmentID
-            let subject = subjectID.flatMap { byID[$0] } ?? item.row.subject
-            let snippet = snippetID.flatMap { byID[$0] } ?? item.row.snippet
-            fresh[item.row.id] = ListRowTranslation(subject: subject, snippet: snippet, sourceHash: item.key.bodyHash)
-        }
-
-        let entries: [(value: CachedTranslation, ticket: SQLiteTranslationCache.Ticket)]
-        do {
-            entries = try misses.map { item in
-                guard let value = fresh[item.row.id], let ticket = tickets[item.row.id] else { throw TranslationError.misaligned }
-                return (CachedTranslation(subject: value.subject, body: value.snippet), ticket)
-            }
-            try Task.checkCancellation()
-            if isCurrent?() == false { throw CancellationError() }
-            // One commit. A later row failing or a cancellation rolls the whole batch back.
-            // A stale generation is rejected above and never reaches this commit.
-            try await cache.putAll(entries, validated: true)
-        } catch is CancellationError {
-            return ListBatchOutcome(status: .cancelled, skipped: skipped, requestCount: 1)
-        } catch let error as TranslationError {
-            return ListBatchOutcome(status: .failed, skipped: skipped, requestCount: 1, failure: error)
-        } catch {
-            return ListBatchOutcome(status: .failed, skipped: skipped, requestCount: 1, failure: .network("缓存写入失败"))
-        }
-
-        var translations: [String: ListRowTranslation] = [:]
-        for item in pending {
-            if let cached = item.cached { translations[item.row.id] = cached }
-            if let value = fresh[item.row.id] { translations[item.row.id] = value }
-        }
-        return ListBatchOutcome(status: .completed, translations: translations, skipped: skipped, requestCount: 1)
     }
 }
 
-private struct Pending {
+private struct PendingRow: Sendable {
     let row: ListTranslationRow
-    let translateSubject: Bool
-    let translateSnippet: Bool
+    let rowToken: UUID
     let key: TranslationCacheKey
-    let cached: ListRowTranslation?
+    let ticket: SQLiteTranslationCache.Ticket
+    let segments: [TranslationSegment]
+    let subjectID: Int?
+    let snippetID: Int?
 }
 
-private struct Binding {
-    enum Field { case subject, snippet }
-    let mailID: String
-    let field: Field
-    let segmentID: Int
+private struct RowResponse: Sendable {
+    let item: PendingRow
+    let rowToken: UUID
+    var requestCount = 0
+    var value: ListRowTranslation?
+    var failure: TranslationError?
+    var cancelled = false
 }

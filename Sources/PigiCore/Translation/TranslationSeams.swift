@@ -15,6 +15,7 @@ public enum TranslationError: Error, Equatable, Sendable {
     case invalidBaseURL
     case misaligned
     case timeout
+    case rateLimited(retryAfter: TimeInterval?)
     case network(String)
     case http(status: Int, message: String)
     case invalidResponse

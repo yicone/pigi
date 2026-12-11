@@ -45,17 +45,24 @@ private let proton = "proton@example.invalid"
 
 private final class HoldingTranslator: SegmentTranslator, @unchecked Sendable {
     private var stored: [[String]] = []
-    var hold = false
+    private var hold = false
     /// A held call waits, then returns a translation even when the caller has cancelled.
-    var finishDespiteCancellation = false
-    var calls: [[String]] { stored }
-    func setHold(_ hold: Bool) { self.hold = hold }
-    func setFinishDespiteCancellation(_ finish: Bool) { self.finishDespiteCancellation = finish }
+    private var finishDespiteCancellation = false
+    private let lock = NSLock()
+    var calls: [[String]] { lock.lock(); defer { lock.unlock() }; return stored }
+    func setHold(_ hold: Bool) { lock.lock(); defer { lock.unlock() }; self.hold = hold }
+    func setFinishDespiteCancellation(_ finish: Bool) { lock.lock(); defer { lock.unlock() }; finishDespiteCancellation = finish }
+
+    private func record(_ segments: [TranslationSegment]) -> (hold: Bool, late: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        stored.append(segments.map(\.text))
+        return (hold, finishDespiteCancellation)
+    }
 
     func translate(_ segments: [TranslationSegment]) async throws -> [TranslationSegment] {
-        stored.append(segments.map(\.text))
-        if hold {
-            if finishDespiteCancellation {
+        let mode = record(segments)
+        if mode.hold {
+            if mode.late {
                 await pauseWithoutObservingCancellation()
             } else {
                 try await Task.sleep(for: .seconds(8))
@@ -317,8 +324,16 @@ struct ListTranslationWindowRegression {
         try await wait("second confirmation did not appear") { buttonExists(window, title: "发送并翻译") }
         try await press(window, title: "发送并翻译")
         try await wait("translation did not finish") { !state.listTranslationBusy && state.listTranslations["mail-4"] != nil }
-        guard translator.calls.count == 1 else { fail("expected one request, got \(translator.calls.count)") }
-        let requested = Set(translator.calls[0])
+        let expectedRows = fixtureMails.filter {
+            viewport.visible.contains($0.id) && $0.accountID == allowed && $0.subject != "中文主题" && $0.id != "mail-0"
+        }
+        guard translator.calls.count == expectedRows.count else { fail("expected one request per uncached row") }
+        for call in translator.calls {
+            guard expectedRows.contains(where: { Set(call) == Set([$0.subject, $0.snippet]) }) else {
+                fail("a request mixed rows or omitted a field")
+            }
+        }
+        let requested = Set(translator.calls.flatMap { $0 })
         try assertRequest(requested, viewport: viewport, extraExcluded: ["Allowed 00", "Snippet 00"])
         guard state.listTranslations["mail-0"]?.subject == "已缓存主题" else { fail("cached row was not shown from cache") }
         guard state.listTranslations["mail-1"] == nil, state.listTranslations["mail-2"] == nil else { fail("skipped account was translated") }
@@ -349,13 +364,19 @@ struct ListTranslationWindowRegression {
         try await press(window, identifier: "mail.list.translation")
         try await press(window, title: "发送并翻译")
         try await wait("scrolled request did not start") { translator.calls.count > beforeScrollRequest }
-        let scrollRequest = Set(translator.calls[translator.calls.count - 1])
-        try assertRequest(scrollRequest, viewport: afterScroll, extraExcluded: translator.calls[0] + ["Allowed 00", "Snippet 00", "已缓存主题", "已缓存摘要"])
-        guard scrollRequest.contains("Allowed 20") || scrollRequest.contains("Snippet 20") else { fail("scrolled viewport did not request the newly visible row") }
+        let scrollRequest = Set(translator.calls.dropFirst(beforeScrollRequest).flatMap { $0 })
+        try assertRequest(scrollRequest, viewport: afterScroll, extraExcluded: Array(requested) + ["Allowed 00", "Snippet 00", "已缓存主题", "已缓存摘要"], requirePartialRows: false)
+        guard !scrollRequest.isEmpty else { fail("scrolled viewport did not request a newly visible row") }
         let appliedBeforeCancel = state.listTranslations
         state.select(.account(skipped))
         try await wait("scope change did not cancel the request") { !state.listTranslationBusy }
-        guard translator.calls.count == beforeScrollRequest + 1 else { fail("scope change started another request") }
+        let cancelledCalls = translator.calls.dropFirst(beforeScrollRequest)
+        guard (1...4).contains(cancelledCalls.count) else { fail("cancelled run exceeded the row concurrency limit") }
+        for call in cancelledCalls {
+            guard fixtureMails.contains(where: { afterScroll.visible.contains($0.id) && Set(call) == Set([$0.subject, $0.snippet]) }) else {
+                fail("cancelled request mixed rows or escaped the viewport")
+            }
+        }
         guard state.listTranslations == appliedBeforeCancel else { fail("cancelled scope change applied translations") }
         guard state.visibleMails.allSatisfy({ $0.accountID == skipped && state.listTranslations[$0.id] == nil }) else {
             fail("skipped account list showed another account's translation")
@@ -769,9 +790,9 @@ private func requireViewport(_ frames: FrameBox) throws -> ViewportSample {
     return sample
 }
 
-private func assertRequest(_ requested: Set<String>, viewport: ViewportSample, extraExcluded: [String]) throws {
+private func assertRequest(_ requested: Set<String>, viewport: ViewportSample, extraExcluded: [String], requirePartialRows: Bool = true) throws {
     let mailByID = Dictionary(uniqueKeysWithValues: fixtureMails.map { ($0.id, $0) })
-    for id in viewport.partial {
+    for id in viewport.partial where requirePartialRows {
         guard let mail = mailByID[id], mail.accountID == allowed, mail.subject != "中文主题" else { continue }
         if extraExcluded.contains(mail.subject) { continue }
         guard requested.contains(mail.subject) else { fail("partial row \(mail.subject) was not requested") }

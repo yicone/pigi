@@ -1,7 +1,7 @@
 import XCTest
 @testable import PigiCore
 
-final class TranslationClientTests: IsolatedPreferencesTestCase {
+final class TranslationClientTests: SyntheticPreferencesTestCase {
     private let key = "sk-test-sentinel-816"
 
     // MARK: Request shape

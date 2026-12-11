@@ -200,6 +200,7 @@ public final class MailTranslationReader {
             return "译文与原文片段未能对齐，请重试翻译。"
         }
         switch error as? TranslationError {
+        case .rateLimited: return "翻译服务请求过多(HTTP 429)，请稍后重试。"
         case .timeout: return "翻译超时，请重试或在设置中调大超时。"
         case .notConfigured, .invalidBaseURL: return "请检查翻译设置中的服务地址、模型和密钥。"
         case .http(let status, _): return "翻译服务返回 HTTP \(status)，请检查设置后重试。"

@@ -1,0 +1,566 @@
+import XCTest
+@testable import PigiCore
+
+@MainActor
+final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
+    private let config = TranslationConfig(enabled: true, baseURL: "https://synthetic.invalid/v1", model: "synthetic")
+    private let policy = SyntheticPolicy()
+
+    private func row(_ id: String, _ subject: String = "Hello", _ snippet: String = "Please reply", account: String = "a.invalid") -> ListTranslationRow {
+        .init(id: id, accountID: account, subject: subject, snippet: snippet)
+    }
+
+    func testMixedScriptPositiveAndNegativeMatrix() {
+        for text in ["Proton Unlimited 限时优惠 5 折", "iPhone 限时优惠 5 折", "Apple Watch 限时优惠 5 折", "这是一封中文邮件，请查看附件并回复，谢谢。", "這是一封中文郵件，請查看附件並回覆，謝謝。"] {
+            XCTAssertFalse(TranslationLanguage.shouldTranslate(text), text)
+        }
+        for text in ["会議資料", "会議資料 PDF", "Amazon 注文確認", "Please review 合同附件内容", "Proton Unlimited 限时优惠 5 折 مرحبا", "Срочно 合同附件内容", "مرحبا 合同附件内容", "会議の資料 PDF", "Please REVIEW 合同附件内容"] {
+            XCTAssertTrue(TranslationLanguage.shouldTranslate(text), text)
+        }
+    }
+
+    func testExactQuantitiesMatrix() {
+        let accepted = [
+            ("Total USD 1299.50", "合计 1299.50 美元"),
+            ("Total $1,299.50", "总计 $1299.50"),
+            ("Der Preis beträgt 1.299 Euro.", "价格为 1299 欧元。"),
+            ("The exact measurement is 1.299 kg", "精确测量为 1.299 公斤"),
+            ("Discount 50%", "折扣 50％"),
+            ("Weight -1.25 kg", "重量 −1.25 公斤"),
+            ("two-factor authentication", "2FA"),
+            ("AppleWatch", "Apple Watch"),
+            ("Apple AppleWatch", "Apple Apple Watch"),
+            ("Your plan is 20 GB", "套餐 20 GB"),
+            ("Total EUR 1.299,50", "总计 EUR 1299.50"),
+            ("USD1299.50", "1299.50美元"),
+            ("20 GB and 30 MB", "20 GB 和 30 MB"),
+        ]
+        for (source, translated) in accepted {
+            XCTAssertTrue(ListTranslationQuantities.matches(source: source, translation: translated), "\(source) -> \(translated)")
+        }
+        let rejected = [
+            ("Total USD 1299.50", "合计 USD 1299.99"),
+            ("Total USD 1299.50", "合计 EUR 1299.50"),
+            ("Weight -1.25 kg", "重量 1.25 kg"),
+            ("Weight 1.25 kg", "重量 1.25 g"),
+            ("The exact measurement is 1.299 kg", "精确测量为 1299 公斤"),
+            ("1.299", "1299"), ("1.299", "1.299"),
+            ("Total USD 1299.50", "合计 USD 1299"),
+            ("Discount 50%", "折扣 5 折"),
+            ("Weight 1 kg and 2 g", "重量 2 kg 和 1 g"),
+            ("Total 1299.50", "总计 1299.50 元"),
+            ("USD1299.50", "1299.99美元"),
+            ("1e3 kg", "1000 公斤"),
+            ("5 widgets", "5"),
+        ]
+        for (source, translated) in rejected {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), "\(source) -> \(translated)")
+        }
+    }
+
+    func testUnknownUnicodeUnitsAndUnconfirmedIdentifiersAbstain() {
+        let rejected = [
+            ("Please review the package weight of 20磅", "请检查包裹重量 20吨"),
+            ("Weight 20磅", "重量 20磅"),
+            ("Weight 20kg", "重量 20吨"),
+            ("Weight 20δραμ", "重量 20"),
+            ("Volume 20ℓ", "体积 20"),
+            ("Weight 20XYZ", "重量 99XYZ"),
+            ("Weight 20XYZ", "重量 20XYZ"),
+            ("Weight 20FA", "重量 99FA"),
+            ("Enable 2FAX", "启用 99FAX"),
+            ("Enable 2FA", "启用 3FA"),
+            ("Code ABC20", "代码 ABC99"),
+        ]
+        for (source, translated) in rejected {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), "\(source) -> \(translated)")
+        }
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Your two-factor authentication is enabled", translation: "您的 2FA 已启用"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Enable 2FA", translation: "启用 2FA"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Weight 20kg", translation: "重量 20公斤"))
+    }
+
+    func testReviewUnitCounterexamplesNeverReturnOrCacheBut2FADoes() async throws {
+        let pairs = [
+            ("Please review the package weight of 20磅", "请检查包裹重量 20吨"),
+            ("Weight 20XYZ", "重量 99XYZ"),
+            ("Weight 20kg", "重量 20磅"),
+            ("Enable 2FA", "启用 3FA"),
+            ("Your two-factor authentication is enabled", "您的 2FA 已启用"),
+            ("Package weight 20kg", "包裹重量 20公斤"),
+        ]
+        let rows = pairs.enumerated().map { row("unit-\($0.offset)", $0.element.0, "") }
+        let fake = SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs))
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: fake, confirm: { _, _ in true })
+        XCTAssertEqual(outcome.status, .completed)
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < 4 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+    }
+
+    func testCompleteUnitTokensRejectUnknownCompoundsPowersAndSymbolContinuations() {
+        for unit in ["kg/s", "kg/h", "kg / s", "m²", "m³", "m^2", "m ** 2", "m ²", "m₂", "kg⁻¹", "kg·m", "kg.s", "kg#s", "kg&s", "kg:s", "kg(s)", "kg (s)", "公斤力", "mμ", "GB/s²"] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: "Value 20" + unit, translation: "数值 20" + unit), unit)
+        }
+        for (source, translated) in [("Flow 20kg/s", "流量 20kg/h"), ("Area 20m²", "面积 20m³"),
+                                     ("Weight 20kg", "重量 20kg/s"), ("Length 20m", "长度 20m³")] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), source)
+        }
+        for (source, translated) in [("Weight 20kg.", "重量 20公斤。"), ("Speed 20GB/s", "速度 20GB/s"),
+                                     ("Weight (20kg)", "重量（20公斤）"), ("Enable 2FA", "启用 2FA")] {
+            XCTAssertTrue(ListTranslationQuantities.matches(source: source, translation: translated), source)
+        }
+    }
+
+    func testCompoundUnitCounterexamplesNeverReturnOrCache() async throws {
+        let pairs = [("Flow 20kg/s", "流量 20kg/h"), ("Area 20m²", "面积 20m³"),
+                     ("Weight 20kg", "重量 20kg/s"), ("Length 20m", "长度 20m³"),
+                     ("Speed 20GB/s", "速度 20GB/s")]
+        let rows = pairs.enumerated().map { row("compound-\($0.offset)", $0.element.0, "") }
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs)), confirm: { _, _ in true })
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < 4 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+    }
+
+    func testNotationAbstentionIsInvariantUnderWhitespaceInsertion() {
+        for marker in ["#", "&", ":", "|", "~", "@", "=", "/", "\\", "^", "*", "+", "-", "²", "⁻¹", "·", "→", "\u{2060}"] {
+            for whitespace in ["", " ", "\t", "\n", "\u{00a0}", "\u{202f}"] {
+                for numberUnitGap in ["", "\n"] {
+                    let source = "Flow 20" + numberUnitGap + "kg" + whitespace + marker + whitespace + "s"
+                    let translated = "流量 20" + numberUnitGap + "kg" + whitespace + marker + whitespace + "h"
+                    XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), source)
+                }
+            }
+        }
+        for (source, translated) in [("Weight 20kg .", "重量 20公斤 。"), ("Weight (20kg )", "重量（20公斤 ）"), ("Weight 20\nkg", "重量 20\n公斤"),
+                                     ("20 GB and 30 MB", "20 GB 和 30 MB"), ("Speed 20GB/s", "速度 20GB/s"),
+                                     ("Enable 2FA", "启用 2FA")] {
+            XCTAssertTrue(ListTranslationQuantities.matches(source: source, translation: translated), source)
+        }
+    }
+
+    func testSpacedUnknownNotationNeverReturnsOrCaches() async throws {
+        let pairs = [("Flow 20kg # s", "流量 20kg # h"), ("Flow 20kg & s", "流量 20kg & h"),
+                     ("Flow 20kg : s", "流量 20kg : h"),
+                     ("Hash rate 20kg", "流量 20kg # h"), ("Ampersand rate 20kg", "流量 20kg & h"),
+                     ("Colon rate 20kg", "流量 20kg : h"), ("Flow 20\nkg # s", "流量 20\nkg # h"),
+                     ("Weight 20kg", "重量 20公斤")]
+        let rows = pairs.enumerated().map { row("spaced-\($0.offset)", $0.element.0, "") }
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs)), confirm: { _, _ in true })
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < pairs.count - 1 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+    }
+
+    func testUnicodeLetterPowersAreNotationBeforeOrdinaryWords() {
+        let markers = ["ⁿ", "ᵐ", "ₙ", "ᵢ", "ʰ", "ᵃ", "ᶜ", "\u{1E030}", "ª", "º", "𝐧", "K", "ⓝ", "Ⅰ", "\u{0302}"]
+        for marker in markers {
+            for separator in ["", " ", "\t", "\n", "\u{00a0}", "\u{202f}"] {
+                for numberUnitGap in ["", "\n"] {
+                    let source = "Weight 20" + numberUnitGap + "kg" + separator + marker
+                    XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: source), source)
+                    XCTAssertFalse(ListTranslationQuantities.matches(source: "Weight 20kg", translation: "重量 20kg" + separator + marker), marker)
+                }
+            }
+        }
+        for text in ["Weight 20kg delivered", "Weight 20kg reçu", "Weight 20kg e\u{0301}tait"] {
+            XCTAssertTrue(ListTranslationQuantities.matches(source: text, translation: "重量 20公斤 已送达"), text)
+        }
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Temperature 20°C", translation: "温度 20℃"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Weight ２０ｋｇ", translation: "重量 20公斤"))
+    }
+
+    func testLetterPowersNeverReturnOrCacheOnSourceOrResponsePaths() async throws {
+        let pairs = [("Weight 20kg ⁿ", "重量 20kg ᵐ"), ("Weight 20kg", "重量 20kg ⁿ"),
+                     ("Attached 20kgⁿ", "重量 20kgᵐ"), ("Newline 20kg\nⁿ", "重量 20kg\nᵐ"),
+                     ("Gap 20\nkg ⁿ", "重量 20\nkg ᵐ"), ("Response 20kg", "重量 20kg\nᵐ"),
+                     ("Subscript 20kg ₙ", "重量 20kg ᵢ"), ("Modifier 20kg", "重量 20kg ʰ"),
+                     ("Good weight 20kg", "重量 20公斤")]
+        let rows = pairs.enumerated().map { row("letter-power-\($0.offset)", $0.element.0, "") }
+        let fake = SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs))
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: fake, confirm: { _, _ in true })
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < pairs.count - 1 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+        let calls = await fake.calls.flatMap { $0.map(\.text) }
+        for sourceIndex in [0, 2, 3, 4, 6] { XCTAssertFalse(calls.contains(pairs[sourceIndex].0), "unsupported source was sent") }
+        for responseIndex in [1, 5, 7] { XCTAssertTrue(calls.contains(pairs[responseIndex].0), "response validation was not exercised") }
+    }
+
+    func testPreviousLetterPowerValidatorCacheVersionIsNotReused() async throws {
+        let item = row("letter-power-legacy", "Weight 20kg", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v4:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let key = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "重量 20kg ⁿ", body: ""), for: try await cache.begin(key), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "重量 20公斤"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "重量 20公斤")
+    }
+
+    func testPreviousSpacedNotationValidatorCacheVersionIsNotReused() async throws {
+        let item = row("spaced-legacy", "Weight 20kg", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v3:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let key = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "重量 20kg # h", body: ""), for: try await cache.begin(key), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "重量 20公斤"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "重量 20公斤")
+    }
+
+    func testPrefixValidatorCacheVersionIsNotReused() async throws {
+        let item = row("prefix-legacy", "Length 20m", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v2:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let key = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "长度 20m³", body: ""), for: try await cache.begin(key), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "长度 20米"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "长度 20米")
+    }
+
+    func testPreviousQuantityValidatorCacheVersionIsNotReused() async throws {
+        let item = row("legacy-quantities", "Weight 20kg", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v1:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "重量 20磅", body: ""), for: try await cache.begin(oldKey), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "重量 20公斤"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "重量 20公斤")
+    }
+
+    func testPerMailRequestsExcludeOtherRowsAndHaveNoHistory() async throws {
+        let rows = [row("promo", "Proton Unlimited 限时优惠 5 折", "已经是中文摘要"),
+                    row("one", "Report Alpha", "Please review report Alpha"),
+                    row("two", "Report Beta", "Please review report Beta")]
+        let transport = SyntheticHTTPTransport()
+        let translator = OpenAICompatibleTranslator(config: config, keyStore: SyntheticKey(), transport: transport, log: SyntheticLog())
+        let result = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: SQLiteTranslationCache(path: ":memory:"), translator: translator, confirm: { sending, _ in
+                XCTAssertEqual(sending, 2); return true
+            })
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(result.requestCount, 2)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any])
+            let messages = try XCTUnwrap(object["messages"] as? [[String: String]])
+            XCTAssertEqual(messages.map { $0["role"] }, ["system", "user"])
+            let payload = messages[1]["content"]!
+            XCTAssertFalse(payload.contains("Proton"))
+            XCTAssertFalse(payload.contains("a.invalid"))
+            XCTAssertNotEqual(payload.contains("Alpha"), payload.contains("Beta"))
+            XCTAssertFalse(payload.contains("译:"))
+        }
+    }
+
+    func testBoundedConcurrencyAndSuccessfulRowsSurviveTimeoutExhaustion() async throws {
+        let rows = (0..<10).map { row("r\($0)", "Report \($0)", "Body \($0)") }
+        let fake = SyntheticTranslator(failSubjects: ["Report 3": [.timeout, .timeout, .timeout]])
+        let waits = SyntheticWaits()
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let result = await ListBatchTranslator(sleep: { await waits.record($0) }).run(rows: rows, policy: policy,
+            configuration: config, cache: cache, translator: fake, confirm: { _, _ in true })
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(result.translations.count, 9)
+        XCTAssertEqual(result.requestCount, 12)
+        XCTAssertEqual(result.failure, .timeout)
+        let peak = await fake.peak
+        XCTAssertLessThanOrEqual(peak, 4)
+        XCTAssertGreaterThan(peak, 1)
+        let delays = await waits.delays
+        XCTAssertEqual(delays, [1, 2])
+        for item in rows {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertEqual(hit != nil, item.id != "r3")
+        }
+    }
+
+    func test429HeaderRetryAndOnlyFailedRowRetries() async throws {
+        let transport = SyntheticHTTPTransport(rateLimitedSubject: "Report Alpha")
+        let client = OpenAICompatibleTranslator(config: config, keyStore: SyntheticKey(), transport: transport, log: SyntheticLog())
+        let waits = SyntheticWaits()
+        let result = await ListBatchTranslator(sleep: { await waits.record($0) }).run(
+            rows: [row("one", "Report Alpha"), row("two", "Report Beta")], policy: policy, configuration: config,
+            cache: SQLiteTranslationCache(path: ":memory:"), translator: client, confirm: { _, _ in true })
+        XCTAssertEqual(result.translations.count, 2)
+        XCTAssertEqual(result.requestCount, 3)
+        let delays = await waits.delays
+        XCTAssertEqual(delays, [3])
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests.filter { String(decoding: $0.httpBody!, as: UTF8.self).contains("Report Beta") }.count, 1)
+        XCTAssertEqual(OpenAICompatibleTranslator.retryAfter("Thu, 01 Jan 1970 00:00:10 GMT", now: Date(timeIntervalSince1970: 0)), 10)
+        XCTAssertNil(OpenAICompatibleTranslator.retryAfter("invalid"))
+        XCTAssertNil(OpenAICompatibleTranslator.retryAfter("-1"))
+    }
+
+    func testRetryAfterTooLongAbandonsRowAndCancellationDuringBackoff() async {
+        let fake = SyntheticTranslator(failSubjects: ["Hello": [.rateLimited(retryAfter: 3600)]])
+        let result = await ListBatchTranslator(sleep: { _ in XCTFail("must not wait or retry") }).run(
+            rows: [row("one")], policy: policy, configuration: config, cache: SQLiteTranslationCache(path: ":memory:"),
+            translator: fake, confirm: { _, _ in true })
+        XCTAssertEqual(result.status, .failed)
+        XCTAssertEqual(result.requestCount, 1)
+        let backoff = SyntheticTranslator(failSubjects: ["Hello": [.timeout]])
+        let cancelled = await ListBatchTranslator(sleep: { _ in throw CancellationError() }).run(
+            rows: [row("one")], policy: policy, configuration: config, cache: SQLiteTranslationCache(path: ":memory:"),
+            translator: backoff, confirm: { _, _ in true })
+        XCTAssertEqual(cancelled.status, .cancelled)
+        XCTAssertEqual(cancelled.requestCount, 1)
+    }
+
+    func testLegalBrandFormattingAcrossRowsIsNotRejected() async {
+        let pairs = [("AppleWatch", "Apple Watch"), ("Apple AppleWatch", "Apple Apple Watch"),
+                     ("two-factor authentication", "2FA"), ("Apple Watch", "Apple Watch")]
+        let fake = SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs))
+        let result = await ListBatchTranslator().run(rows: pairs.enumerated().map { row("r\($0.offset)", $0.element.0, "") },
+            policy: policy, configuration: config, cache: SQLiteTranslationCache(path: ":memory:"), translator: fake, confirm: { _, _ in true })
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(result.translations.count, pairs.count)
+    }
+
+    func testWrongAmountAndUncertainNumbersNeverCacheButOtherRowsSucceed() async throws {
+        let rows = [row("wrong", "Total USD 1299.50", ""), row("ambiguous", "1.299", "Hello"), row("good", "Hello", "")]
+        let fake = SyntheticTranslator(replacements: ["Total USD 1299.50": "合计 USD 1299.99"])
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let result = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config, cache: cache,
+            translator: fake, confirm: { _, _ in true })
+        // The ambiguous numeric-only subject isn't sent, but its eligible snippet is.
+        // It must still abstain on an uncertain source field rather than caching a row.
+        XCTAssertNil(result.translations["wrong"])
+        XCTAssertNil(result.translations["ambiguous"])
+        XCTAssertNotNil(result.translations["good"])
+        for item in rows.prefix(2) {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertNil(hit)
+        }
+    }
+
+    func testClearAndPurgeInvalidateEvenQueuedRows() async throws {
+        for purge in [false, true] {
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let fake = SyntheticTranslator(hook: {
+                if purge { try await cache.purge(accountID: "a.invalid") } else { try await cache.clear() }
+            })
+            let rows = (0..<6).map { row("r\($0)", "Report \($0)") }
+            let result = await ListBatchTranslator(concurrency: 1).run(rows: rows, policy: policy, configuration: config,
+                cache: cache, translator: fake, confirm: { _, _ in true })
+            XCTAssertTrue(result.translations.isEmpty)
+            for item in rows {
+                let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+                XCTAssertNil(hit)
+            }
+        }
+    }
+
+    func testUncooperativeLateResponseAfterCancelOrSourceChangeIsIgnored() async throws {
+        for changeSource in [false, true] {
+            let started = expectation(description: "started")
+            let gate = SyntheticGate(started: started)
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let item = row("one")
+            var current = true
+            let task = Task {
+                await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config, cache: cache,
+                    translator: gate, confirm: { _, _ in true }, isRowCurrent: { _ in current })
+            }
+            await fulfillment(of: [started], timeout: 2)
+            if changeSource { current = false } else { task.cancel() }
+            await gate.resume()
+            let result = await task.value
+            XCTAssertTrue(result.translations.isEmpty)
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertNil(hit)
+        }
+    }
+
+    func testAccountIsolationOldVersionMissAndWholeMailCacheUnchanged() async throws {
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let first = row("shared", account: "first.invalid")
+        let second = row("shared", account: "second.invalid")
+        let oldHash = TranslationCacheKey.sourceHash(subject: first.subject, body: first.snippet, isHTML: false)
+        let oldKey = TranslationCacheKey(accountID: first.accountID, mailID: ListTranslationCache.cacheMailID(first.id), bodyHash: oldHash, configuration: config)
+        let wholeKey = TranslationCacheKey(accountID: first.accountID, mailID: first.id, bodyHash: oldHash, configuration: config)
+        let whole = CachedTranslation(subject: "整封", body: "缓存")
+        try await cache.put(whole, for: try await cache.begin(wholeKey), validated: true)
+        try await cache.put(CachedTranslation(subject: "旧错误", body: "缓存"), for: try await cache.begin(oldKey), validated: true)
+        let fake = SyntheticTranslator()
+        for item in [first, second, first] {
+            let result = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+                cache: cache, translator: fake, confirm: { _, _ in true })
+            XCTAssertEqual(result.translations[item.id]?.subject, "译:" + item.subject)
+        }
+        let calls = await fake.calls
+        XCTAssertEqual(calls.count, 2)
+        let wholeHit = try await cache.get(wholeKey)
+        XCTAssertEqual(wholeHit, whole)
+    }
+
+    func testCrossRowResponseIDsAndEmptyFieldsAreRejectedWithoutRetry() async throws {
+        for mode in [SyntheticMalformedTranslator.Mode.crossRowIDs, .emptyField, .duplicateID] {
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let rows = [row("one"), row("two")]
+            let result = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+                cache: cache, translator: SyntheticMalformedTranslator(mode: mode), confirm: { _, _ in true })
+            XCTAssertTrue(result.translations.isEmpty)
+            XCTAssertEqual(result.requestCount, 2)
+            XCTAssertEqual(result.failure, .misaligned)
+            for item in rows {
+                let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+                XCTAssertNil(hit)
+            }
+        }
+    }
+
+    func testAStaleRowDoesNotSuppressAnotherSuccessfulRow() async throws {
+        let fake = SyntheticTranslator()
+        let rows = [row("stale"), row("good")]
+        var didConfirm = false
+        let result = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: SQLiteTranslationCache(path: ":memory:"), translator: fake,
+            confirm: { _, _ in didConfirm = true; return true },
+            isRowCurrent: { item in !didConfirm || item.id != "stale" })
+        XCTAssertNil(result.translations["stale"])
+        XCTAssertNotNil(result.translations["good"])
+        XCTAssertEqual(result.requestCount, 1)
+    }
+
+    func testSyntheticEntryUsesOnlyMemoryPreferencesAndExplicitCache() async throws {
+        let store = TranslationConfigStore(defaults: MemoryPreferences())
+        store.save(config)
+        XCTAssertEqual(store.load(), config)
+        let item = row("one")
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let result = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(), confirm: { _, _ in true })
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertTrue(AppSupport.refusesRealUserData)
+    }
+}
+
+private struct SyntheticPolicy: TranslationPolicy {
+    func permission(forAccount accountID: String) -> TranslationPermission { .allowed }
+}
+private struct SyntheticKey: KeyStore {
+    func apiKey() throws -> String? { "synthetic-only" }
+    func setAPIKey(_ value: String) -> Bool { false }
+}
+private struct SyntheticLog: TranslationLogging {
+    func info(_ message: String) {}
+    func error(_ message: String) {}
+}
+private actor SyntheticWaits {
+    var delays: [Double] = []
+    func record(_ delay: Double) { delays.append(delay) }
+}
+private actor SyntheticTranslator: SegmentTranslator {
+    var calls: [[TranslationSegment]] = []
+    var peak = 0
+    private var active = 0
+    private var failSubjects: [String: [TranslationError]]
+    private let replacements: [String: String]
+    private var hook: (@Sendable () async throws -> Void)?
+    init(failSubjects: [String: [TranslationError]] = [:], replacements: [String: String] = [:],
+         hook: (@Sendable () async throws -> Void)? = nil) {
+        self.failSubjects = failSubjects; self.replacements = replacements; self.hook = hook
+    }
+    func translate(_ segments: [TranslationSegment]) async throws -> [TranslationSegment] {
+        calls.append(segments); active += 1; peak = max(peak, active)
+        defer { active -= 1 }
+        let action = hook; hook = nil
+        try await action?()
+        try await Task.sleep(for: .milliseconds(2))
+        if let subject = segments.first?.text, var errors = failSubjects[subject], !errors.isEmpty {
+            let error = errors.removeFirst(); failSubjects[subject] = errors; throw error
+        }
+        return segments.map { .init(id: $0.id, text: replacements[$0.text] ?? "译:" + $0.text) }
+    }
+}
+private actor SyntheticGate: SegmentTranslator {
+    private let started: XCTestExpectation
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(started: XCTestExpectation) { self.started = started }
+    func translate(_ segments: [TranslationSegment]) async throws -> [TranslationSegment] {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation; started.fulfill()
+        }
+        return segments.map { .init(id: $0.id, text: "译:" + $0.text) }
+    }
+    func resume() { continuation?.resume(); continuation = nil }
+}
+private actor SyntheticHTTPTransport: HTTPTransport {
+    var requests: [URLRequest] = []
+    private var rateLimitedSubject: String?
+    init(rateLimitedSubject: String? = nil) { self.rateLimitedSubject = rateLimitedSubject }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        let messages = body["messages"] as! [[String: String]]
+        let items = try JSONDecoder().decode([TranslationItem].self, from: Data(messages[1]["content"]!.utf8))
+        if let target = rateLimitedSubject, items.contains(where: { $0.t == target }) {
+            rateLimitedSubject = nil
+            return (Data(), HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "3"])!)
+        }
+        let output = items.map { TranslationItem(i: $0.i, t: "译:" + $0.t) }
+        let content = String(decoding: try JSONEncoder().encode(output), as: UTF8.self)
+        let data = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content]]]])
+        return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+private struct SyntheticMalformedTranslator: SegmentTranslator {
+    enum Mode { case crossRowIDs, emptyField, duplicateID }
+    let mode: Mode
+    func translate(_ segments: [TranslationSegment]) async throws -> [TranslationSegment] {
+        switch mode {
+        case .crossRowIDs: return segments.map { .init(id: $0.id + 2, text: "不属于本行") }
+        case .emptyField: return segments.map { .init(id: $0.id, text: "   ") }
+        case .duplicateID: return segments.map { .init(id: segments[0].id, text: $0.text) }
+        }
+    }
+}

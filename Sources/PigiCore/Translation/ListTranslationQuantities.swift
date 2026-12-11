@@ -65,21 +65,13 @@ enum ListTranslationQuantities {
         for match in matches {
             let preceding = ns.substring(to: match.range.location).last
             let following = ns.substring(from: NSMaxRange(match.range))
-            // Digits embedded in a product/acronym (AppleWatch2, 2FA) are identifiers,
-            // not quantities. Preserve the existing numeric guard for recognised units.
-            let knownUnit = units.contains { following.hasPrefix($0) }
-            let precedingText = ns.substring(to: match.range.location)
-            let hasCurrencyPrefix = units.contains { unit in
-                currencyUnits.contains(unitAliases[unit]!) && precedingText.hasSuffix(unit)
-            }
-            if preceding?.isASCII == true && preceding?.isLetter == true && !hasCurrencyPrefix { continue }
-            if following.first?.isASCII == true && following.first?.isLetter == true && !knownUnit {
-                let word = following.prefix(while: { $0.isASCII && $0.isLetter })
-                // Acronyms are identifiers; unknown lowercase units require abstention.
-                if word.count >= 2 && word.allSatisfy(\.isUppercase) { continue }
-                return nil
-            }
             let rawNumber = ns.substring(with: match.range)
+            // The only confirmed numeric identifier exception is the complete 2FA token.
+            // Chinese prose can follow it, but ASCII token continuations (2FAX/2FA20) cannot.
+            let identifierEnd = following.dropFirst(2).first
+            let beginsToken = preceding.map { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) } ?? true
+            let endsToken = identifierEnd.map { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_")) } ?? true
+            if rawNumber == "2", following.hasPrefix("FA"), beginsToken, endsToken { continue }
             guard let value = decimal(rawNumber, format: format) else { return nil }
             let before = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespaces)
             let after = ns.substring(from: NSMaxRange(match.range)).trimmingCharacters(in: .whitespaces)
@@ -93,9 +85,12 @@ enum ListTranslationQuantities {
                 guard after.hasPrefix(unit) else { return false }
                 return unit.last?.isASCII != true || unit.last?.isLetter != true || after.dropFirst(unit.count).first?.isASCII != true || after.dropFirst(unit.count).first?.isLetter != true
             }
-            // An unrecognised adjacent unit/currency is uncertainty, not a unitless value.
+            // Unknown ASCII prefixes are unsupported notation, not a reason to discard digits.
+            if preceding?.isASCII == true, preceding?.isLetter == true, prefix == nil { return nil }
+            // Unknown suffixes in ANY script (including 磅/吨), or symbols such as ℓ,
+            // are uncertainty. Never reduce them to a unitless quantity.
             if suffix == nil, let first = after.first,
-               (first.isASCII && first.isLetter || first.unicodeScalars.contains(where: { $0.properties.generalCategory == .currencySymbol })) {
+               (first.isLetter || first.unicodeScalars.contains(where: CharacterSet.symbols.contains)) {
                 return nil
             }
             let identities = [prefix, suffix].compactMap { $0.flatMap { unitAliases[$0] } }

@@ -58,6 +58,67 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         }
     }
 
+    func testUnknownUnicodeUnitsAndUnconfirmedIdentifiersAbstain() {
+        let rejected = [
+            ("Please review the package weight of 20磅", "请检查包裹重量 20吨"),
+            ("Weight 20磅", "重量 20磅"),
+            ("Weight 20kg", "重量 20吨"),
+            ("Weight 20δραμ", "重量 20"),
+            ("Volume 20ℓ", "体积 20"),
+            ("Weight 20XYZ", "重量 99XYZ"),
+            ("Weight 20XYZ", "重量 20XYZ"),
+            ("Weight 20FA", "重量 99FA"),
+            ("Enable 2FAX", "启用 99FAX"),
+            ("Enable 2FA", "启用 3FA"),
+            ("Code ABC20", "代码 ABC99"),
+        ]
+        for (source, translated) in rejected {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), "\(source) -> \(translated)")
+        }
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Your two-factor authentication is enabled", translation: "您的 2FA 已启用"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Enable 2FA", translation: "启用 2FA"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Weight 20kg", translation: "重量 20公斤"))
+    }
+
+    func testReviewUnitCounterexamplesNeverReturnOrCacheBut2FADoes() async throws {
+        let pairs = [
+            ("Please review the package weight of 20磅", "请检查包裹重量 20吨"),
+            ("Weight 20XYZ", "重量 99XYZ"),
+            ("Weight 20kg", "重量 20磅"),
+            ("Enable 2FA", "启用 3FA"),
+            ("Your two-factor authentication is enabled", "您的 2FA 已启用"),
+            ("Package weight 20kg", "包裹重量 20公斤"),
+        ]
+        let rows = pairs.enumerated().map { row("unit-\($0.offset)", $0.element.0, "") }
+        let fake = SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs))
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let outcome = await ListBatchTranslator().run(rows: rows, policy: policy, configuration: config,
+            cache: cache, translator: fake, confirm: { _, _ in true })
+        XCTAssertEqual(outcome.status, .completed)
+        for (index, item) in rows.enumerated() {
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            if index < 4 {
+                XCTAssertNil(outcome.translations[item.id], pairs[index].0)
+                XCTAssertNil(hit, pairs[index].0)
+            } else {
+                XCTAssertEqual(outcome.translations[item.id]?.subject, pairs[index].1)
+                XCTAssertEqual(hit?.subject, pairs[index].1)
+            }
+        }
+    }
+
+    func testPreviousQuantityValidatorCacheVersionIsNotReused() async throws {
+        let item = row("legacy-quantities", "Weight 20kg", "")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v1:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "重量 20磅", body: ""), for: try await cache.begin(oldKey), validated: true)
+        let outcome = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+            cache: cache, translator: SyntheticTranslator(replacements: [item.subject: "重量 20公斤"]), confirm: { _, _ in true })
+        XCTAssertEqual(outcome.requestCount, 1)
+        XCTAssertEqual(outcome.translations[item.id]?.subject, "重量 20公斤")
+    }
+
     func testPerMailRequestsExcludeOtherRowsAndHaveNoHistory() async throws {
         let rows = [row("promo", "Proton Unlimited 限时优惠 5 折", "已经是中文摘要"),
                     row("one", "Report Alpha", "Please review report Alpha"),

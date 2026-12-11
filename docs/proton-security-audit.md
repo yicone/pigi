@@ -1,7 +1,7 @@
 # Proton 异常、缓存与依赖审计
 
-审计日期：2026-11-03。基线：fork main `6d3ad26`。仅针对 Pigi 的只读
-Proton helper 及其本地缓存路径，不代表 Proton 服务或整个操作系统的安全认证。
+审计日期：2026-11-03。基线：fork main `6d3ad26`。仅针对 Pigi 的 Proton helper
+及其本地缓存路径（当前已读写回例外见文末 ACM-806），不代表 Proton 服务或整个操作系统的安全认证。
 测试均使用回环服务、临时生成密钥、内存 SQLite、替代钥匙串和合成邮件；不访问用户邮箱。
 
 ## 异常与签名
@@ -22,7 +22,7 @@ Proton helper 及其本地缓存路径，不代表 Proton 服务或整个操作�
   旧数据库增加可空列；旧邮件在重新同步正文前不具有新校验结果，不将空状态当作验证通过。
   校验范围为加密正文中的 OpenPGP 签名，不覆盖外层主题/邮件头、独立 MIME detached 签名、
   DKIM 或现实身份；依赖 Proton API 返回的地址到公钥绑定，未做独立 Key Transparency/联系人
-  钉扎信任验证。公钥查询失败不阻止正文读取，也不宣称真实性；账号操作继续只读。
+  钉扎信任验证。公钥查询失败不阻止正文读取，也不宣称真实性；其余账号操作继续只读（已读例外见 ACM-806）。
 - 断网、超时、429、407、版本头拒绝、验证码要求各有固定错误码与提示。
   helper 关闭自动网络重试；同步失败后等 120 秒再试，游标不跨过失败消息。
   events 与其他接口使用相同的具体错误分类，HTTP 400/422/404 本身不证明游标过期；
@@ -226,3 +226,41 @@ helper 版本 0.4.0。IMAP 与 WKWebView 未改。
 Go 回归在回环上断言 CONNECT、SOCKS5、direct 不走代理、以及失败不落到源站。
 Swift 用注入的系统代理字典覆盖 HTTPS、SOCKS、PAC、无代理和 ExceptionsList。
 这些都不等于关 TUN、只开系统代理时用真实账号同步成功。
+
+
+## ACM-806：仅已读写回（2026-11-30）
+
+实现基线为 main `b23684d2f1749eb7484cdc798c31869c2c729ac5`。用户批准的写权限
+仅限标为已读；此前“只读”的描述对这一个操作不再适用，不包括标为未读、星标、
+归档、移动、删除、退订或发信。helper 0.5.0 在 hello 中声明 `mark_read`，只接收
+单个经过 ID 校验的 `id`，拒绝额外字段；调用固定 SDK 的 `MarkMessagesRead`，
+即 `PUT /mail/v4/messages/read`。不开放通用 URL、HTTP 方法或任意标签修改。
+旧 helper 缺少此能力时 Swift 报不兼容，不降级到本地伪成功。
+
+AppState 的打开邮件、右键标为已读及全部已读经 ArchiveClient/LocalEngine 到 ProtonSession
+私有管道。仅 `add=[] / remove=[UNREAD] / trash=false` 可以绕过 Proton 写保护；
+其他操作仍拒绝。单条写回及批量中的每条均先等待服务器确认，再以 SQLite 事务
+更新本地 unread 和标签，保留其他标签。批量部分失败保留已确认条目的结果；
+失败条目仍未读。UI 对 Proton 不乐观置已读，进行中同一邮件去重；失败显示固定错误，
+重新打开邮件或再次标为已读可手动重试，不引入持久写入队列或自动写回重试。
+
+网络断开、超时或凭据补存/本地事务失败可能发生在服务端已经接受写回之后；
+本地保留未读并显式报错，重试相同的幂等标记操作。后续正常同步也可能带回已读状态。
+这不是跨服务事务，不承诺服务端回滚。每次请求沿用 session 导出与凭据补存流程，
+包括网络失败后的补存；账号删除或会话替换后不会由旧请求更新本地行。
+不新增凭据、邮件标识或诊断日志。
+
+本单仅运行 `python3 Tests/proton-read-regression.py` 的合成验证：Go 回环 HTTP
+与 Swift 假 helper/假会话、内存 SQLite、替代钥匙串；Swift 编译包含受影响的 UI 源码，
+命令行测试直接走 AppState 操作，不创建 NSApplication 或窗口。
+脚本在启动测试前验证 Seatbelt 隔离，禁止访问真实用户 Library、日常工作区及 securityd，
+禁止外网，仅允许合成回环服务。HOME/CFFIXED_USER_HOME 均为临时目录，
+排除真实 Keychain.swift、MailCache.swift 和 PigiApp.swift。
+历史会启动 App 的 `proton-sync-regression.sh`、构建签名/部署脚本未在本单运行。
+依赖源下载是单独的构建准备，不运行候选 App。
+
+覆盖成功、固定错误与重试、凭据补存失败、无效确认、旧 helper 能力拒绝、SQLite 写失败、
+损坏标签拒绝、批量部分成功、账号隔离、旧会话替换、同步途中旧元数据覆盖保护、后续新事件
+及其他写操作拒绝。脚本亦运行既有无窗口的 Swift helper/login 回归源码。未操作真实 Proton、真实 mail.db、钥匙串、生产配置、
+运行中的 App 或网页端；未做鼠标交互、真实账号/真实服务器同步验收。
+**合成通过不代表真实 Proton 已读同步成功**；真实写回验证须另单另批。

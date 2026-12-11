@@ -211,12 +211,16 @@ extension LocalEngine {
     private func kind(_ email: String) -> String { (try? account(email)?["kind"]?.text) ?? "gmail" }
 
     private func requireWritable(_ email: String) throws {
-        if kind(email) == "proton" { throw ArchiveClient.Failure(message: "Proton 邮箱为只读，不改变已读、星标或文件夹") }
+        if kind(email) == "proton" { throw ArchiveClient.Failure(message: "Proton 仅支持标为已读，不支持其他邮件修改") }
     }
 
     /// Changes labels (Gmail vocabulary) on the server, then records the result locally.
     func modify(account: String, ids: [String], add: [String], remove: [String], trash: Bool = false) async throws {
         guard !ids.isEmpty, try self.account(account) != nil else { throw ArchiveClient.Failure(message: "未知的邮箱") }
+        if kind(account) == "proton", add.isEmpty, remove == ["UNREAD"], !trash {
+            try await markProtonRead(account, ids: ids)
+            return
+        }
         try requireWritable(account)
         var results: [String: [String]] = [:]
         if kind(account) == "imap" {

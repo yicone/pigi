@@ -87,7 +87,7 @@ func TestHelloAdvertisesConfigureNetwork(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &hello); err != nil {
 		t.Fatal(err)
 	}
-	if hello.Result.HelperVersion != "0.4.0" || !contains(hello.Result.Methods, "configure_network") {
+	if hello.Result.HelperVersion != "0.5.0" || !contains(hello.Result.Methods, "configure_network") || !contains(hello.Result.Methods, "mark_read") {
 		t.Fatalf("hello: %+v", hello.Result)
 	}
 	var rejected Response

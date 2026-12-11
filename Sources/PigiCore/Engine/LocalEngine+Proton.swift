@@ -76,6 +76,50 @@ extension LocalEngine {
         guard protonSessions[email] === remote, try account(email)?["kind"]?.text == "proton" else { throw CancellationError() }
     }
 
+    /// Server first. A failed/ambiguous write leaves this message unread locally;
+    /// opening it again retries the idempotent operation. No persistent write queue.
+    func markProtonRead(_ email: String, ids: [String]) async throws {
+        let remote: any ProtonSyncRemote
+        if let active = protonSessions[email] { remote = active }
+        else {
+            let restored = try ProtonSession.fromKeychain(email)
+            protonSessions[email] = restored
+            do { try await restored.resume() }
+            catch {
+                if protonSessions[email] === restored {
+                    restored.deactivate()
+                    protonSessions[email] = nil
+                }
+                throw error
+            }
+            remote = restored
+        }
+        for id in Array(Set(ids)).sorted() {
+            try Task.checkCancellation()
+            try checkProton(email, remote)
+            try await remote.markRead(id: id)
+            try checkProton(email, remote)
+            // Preserve every other label, including flags changed during await.
+            do {
+                let store = try db()
+                try store.transaction {
+                    guard let json = try store.query("SELECT labels FROM messages WHERE account=? AND id=? AND status!='deleted'",
+                                                     [.text(email), .text(id)]).first?["labels"]?.text else {
+                        throw ProtonHelperError.notFound
+                    }
+                    let labels = try JSONDecoder().decode([String].self, from: Data(json.utf8)).filter { $0 != "UNREAD" }
+                    let seq = try nextSeq()
+                    try store.run("UPDATE messages SET labels=?,unread=0,seq=? WHERE account=? AND id=?",
+                                  [.text(labelsJSON(labels)), .int(seq), .text(email), .text(id)])
+                }
+            } catch {
+                // Neither SQL nor decoding diagnostics may include mail data.
+                throw ArchiveClient.Failure(message: "已读状态未保存，请刷新或重试")
+            }
+            announce()
+        }
+    }
+
     func syncProton(_ email: String) async -> Double {
         var attempted: (any ProtonSyncRemote)?
         do {
@@ -215,10 +259,19 @@ extension LocalEngine {
 
     private func fetchProton(_ email: String, id: String, remote: any ProtonSyncRemote) async throws {
         do {
+            let startedAt = try currentSeq()
             let meta = try await remote.metadata(id: id)
             let body = try await remote.decrypt(id: id)
             try checkProton(email, remote)
             guard meta.id == id else { throw ProtonHelperError.protocolViolation }
+            var labels = meta.mappedLabels
+            // A fetch started before an acknowledged mark-read may still carry
+            // old unread metadata. A later fetch/event remains authoritative.
+            if meta.unread,
+               let row = try db().query("SELECT unread,seq FROM messages WHERE account=? AND id=?", [.text(email), .text(id)]).first,
+               row["unread"]?.int == 0, (row["seq"]?.int ?? 0) > startedAt {
+                labels.removeAll { $0 == "UNREAD" }
+            }
             let mime = body.mimeType.lowercased()
             let html: String
             let text: String
@@ -239,7 +292,7 @@ extension LocalEngine {
             }
             try save(Draft(account: email, id: id, threadID: nil, date: meta.time * 1000, subject: meta.subject,
                            name: meta.sender_name, address: meta.sender_email, to: meta.toHeader,
-                           snippet: String(text.prefix(200)), labels: meta.mappedLabels, attachments: attachments,
+                           snippet: String(text.prefix(200)), labels: labels, attachments: attachments,
                            inlineImages: inlineImages, size: meta.size,
                            html: html, text: text, headers: [:], signatureStatus: body.signatureStatus))
         } catch ProtonHelperError.notFound {

@@ -681,8 +681,25 @@ final class AppState {
         setRead(id, mail.isUnread)
     }
 
+    @ObservationIgnored private var protonReadPending: Set<String> = []
+
     private func setRead(_ id: String, _ read: Bool) {
-        guard let mail = mail(id), !isReadOnly(mail.accountID) else { return }
+        guard let mail = mail(id) else { return }
+        if isReadOnly(mail.accountID) {
+            guard read, mail.isUnread, protonReadPending.insert(id).inserted else { return }
+            Task {
+                defer { protonReadPending.remove(id) }
+                do {
+                    try await ArchiveClient().modify(account: mail.accountID, id: mail.remoteID, add: [], remove: ["UNREAD"])
+                    update(id) { $0.isUnread = false }
+                } catch {
+                    // Keep the server-confirmed local state. Opening again or
+                    // choosing Mark Read retries; no silent background writes.
+                    syncError = "标记已读失败:\(error.localizedDescription)"
+                }
+            }
+            return
+        }
         update(id) { $0.isUnread = !read }
         readChanges[id] = LocalChange(value: read)
         sendToBackend(mail, failure: "标记已读失败") {
@@ -693,13 +710,14 @@ final class AppState {
         }
     }
 
-    var unreadVisibleCount: Int { visibleMails.filter { $0.isUnread && !isReadOnly($0.accountID) }.count }
+    var unreadVisibleCount: Int { visibleMails.filter { $0.isUnread }.count }
 
     /// Marks everything unread in the current list as read; Gmail mails go up one call per mailbox.
     func markAllRead(ids: Set<String>? = nil) {
-        let targets = (ids.map { selected in mails.filter { selected.contains($0.id) } } ?? visibleMails).filter { $0.isUnread && !isReadOnly($0.accountID) }
+        let targets = (ids.map { selected in mails.filter { selected.contains($0.id) } } ?? visibleMails).filter { $0.isUnread }
         guard !targets.isEmpty else { return }
-        let gmail = targets
+        for mail in targets where isReadOnly(mail.accountID) { setRead(mail.id, true) }
+        let gmail = targets.filter { !isReadOnly($0.accountID) }
         for mail in gmail {
             update(mail.id) { $0.isUnread = false }
             readChanges[mail.id] = LocalChange(value: true)
@@ -747,7 +765,7 @@ final class AppState {
     @ObservationIgnored private var listTranslationAccepted = false
 
     func confirmMarkAllRead(_ list: [Mail]) {
-        let ids = Set(list.filter { $0.isUnread && !isReadOnly($0.accountID) }.map(\.id))
+        let ids = Set(list.filter { $0.isUnread }.map(\.id))
         markAllReadIDs = ids.isEmpty ? nil : ids
     }
 

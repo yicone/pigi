@@ -43,7 +43,9 @@ struct MailDetailContent: View {
                         Button("删除") { state.delete(mail.id) }
                         Divider()
                         Button(mail.isUnread ? "标为已读" : "标为未读") { state.toggleUnread(mail.id) }
-                        } else { Text("Proton 邮箱为只读") }
+                        } else if mail.isUnread {
+                            Button("标为已读") { state.toggleUnread(mail.id) }
+                        } else { Text("Proton 仅支持标为已读") }
                         Button(translation.actionTitle(account: mail.accountID, isProton: isProton)) { translate() }
                             .disabled(!mail.bodyLoaded || translation.isTranslating)
                             .accessibilityIdentifier("mail.translation.menu")

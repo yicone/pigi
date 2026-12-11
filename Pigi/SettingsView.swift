@@ -517,7 +517,7 @@ struct AccountsPage: View {
                 Spacer(minLength: 12)
                 Menu {
                     Button("Gmail(登录授权)") { Task { await state.addGmailAccount() } }
-                    Button("Proton（只读）…") { addingProton = true }
+                    Button("Proton（支持已读同步）…") { addingProton = true }
                     Button("其他邮箱(IMAP)…") { adding = true }
                 } label: {
                     Label("添加邮箱", systemImage: "plus")

@@ -35,6 +35,7 @@ enum Keychain {
 @MainActor enum MainWindow { static func show() {} }
 
 actor FixtureProton: ProtonSyncRemote {
+    func markRead(id: String) async throws { throw ProtonHelperError.unknownMethod }
     var snapshotPages = ["": ["one", "two"], "two": [String]()]
     var rows: [String: ProtonSyncMetadata] = [:]
     var bodies: [String: ProtonMessageBody] = [:]
@@ -206,16 +207,16 @@ extension LocalEngine {
         for operation in 0..<3 {
             do {
                 switch operation {
-                case 0: try await engine.modify(account: email, ids: ["three"], add: [], remove: ["UNREAD"])
+                case 0: try await engine.modify(account: email, ids: ["three"], add: ["UNREAD"], remove: [])
                 case 1: _ = try await engine.unsubscribe(account: email, id: "three")
                 default: try await engine.mute(account: email, sender: "sender@example.test", id: "three")
                 }
                 fatalError("Proton write allowed")
-            } catch let error as ArchiveClient.Failure { precondition(error.message.contains("只读")) }
+            } catch let error as ArchiveClient.Failure { precondition(error.message == "Proton 仅支持标为已读，不支持其他邮件修改") }
         }
         let muted = try await engine.inspect("SELECT count(*) AS n FROM muted")
         precondition(muted.first?["n"]?.int == 0)
-        print("PASS: engine rejects modify, unsubscribe and mute before side effects")
+        print("PASS: engine rejects mark-unread, unsubscribe and mute before side effects")
 
         try await engine.deleteAccount(other)
         for table in ["accounts", "messages", "attachments", "inline_images", "account_labels", "proton_snapshot", "muted"] {

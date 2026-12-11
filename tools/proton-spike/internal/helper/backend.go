@@ -245,6 +245,20 @@ func (b *ProtonBackend) Call(ctx context.Context, method string, raw json.RawMes
 			return nil, fail("key")
 		}
 		return map[string]string{"body": string(plain), "mime_type": string(msg.MIMEType), "signature_status": status}, nil
+	case "mark_read":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if !Decode(raw, &p) || !validID(p.ID) {
+			return nil, fail("invalid_params")
+		}
+		if b.client == nil || b.rings == nil {
+			return nil, fail("not_authenticated")
+		}
+		if err := b.client.MarkMessagesRead(ctx, p.ID); err != nil {
+			return nil, classify(err, "upstream")
+		}
+		return map[string]bool{"marked_read": true}, nil
 	case "snapshot", "events", "labels", "latest", "metadata", "session", "resume":
 		return b.syncCall(ctx, method, raw)
 	case "logout":

@@ -10,6 +10,95 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         .init(id: id, accountID: account, subject: subject, snippet: snippet)
     }
 
+    private var v8Pairs: [(String, String, String)] { [
+        ("Join for $199/year", "199美元/年", "299美元/年"),
+        ("Join for $199/year", "每年199美元", "199美元/月"),
+        ("Join for $19/month", "每月19美元", "每年19美元"),
+        ("Join for EUR 12/week", "12欧元/周", "12美元/周"),
+        ("Join for £2/day", "每天2英镑", "每天3英镑"),
+        ("Join for $199.50/year", "每年199.50美元", "每年199.99美元"),
+        ("Join for -$199/year", "每年-199美元", "每年199美元"),
+        ("Flat Rate CDN 1M", "固定费率 CDN 1M", "固定费率 CDN 2M"),
+        ("Plan 10K", "套餐 10K", "套餐 10M"),
+        ("Plan 2B", "套餐 2B", "套餐 3B"),
+        ("Dec 8, 2026–Jan 7, 2027", "2026年12月8日至2027年1月7日", "2026年12月8日至2027年1月8日"),
+        ("Dec 8, 2026—Jan 7, 2027", "2026年12月8日–2027年1月7日", "2026年12月8日–2028年1月7日"),
+        ("December 8, 2026 – January 7, 2027", "2026年12月8日—2027年1月7日", "2027年1月7日—2026年12月8日"),
+        ("Notice on Dec 8, 2026", "2026年12月8日的通知", "2027年12月8日的通知"),
+        ("Receipt #2079-9…", "收据 编号2079-9…", "收据 编号2079-8…"),
+        ("Receipt #2079-9...", "收据 #2079-9…", "收据 #2078-9…"),
+        ("Failed in 29", "在29失败", "在30失败"),
+        ("Failed in 29…", "在29失败…", "在30失败…"),
+    ] }
+
+    func testV8NormalCompositePairsReachValidationAndCacheOnlyExactValues() async throws {
+        for (index, pair) in v8Pairs.enumerated() {
+            XCTAssertEqual(ListTranslationQuantities.comparison(source: pair.0, translation: pair.0), .equal, pair.0)
+            for (translated, accepted) in [(pair.1, true), (pair.2, false)] {
+                let item = row("v8-\(index)", pair.0, "Please reply")
+                let cache = SQLiteTranslationCache(path: ":memory:")
+                let log = V6Log()
+                let result = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                    cache: cache, translator: SyntheticTranslator(replacements: [pair.0: translated]),
+                    confirm: { sending, skipped in XCTAssertEqual(sending, 1); XCTAssertEqual(skipped, 0); return true })
+                XCTAssertEqual(result.requestCount, 1, pair.0)
+                XCTAssertEqual(result.translations[item.id]?.subject, accepted ? translated : nil, "\(pair.0) -> \(translated)")
+                let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+                XCTAssertEqual(hit?.subject, accepted ? translated : nil, pair.0)
+                XCTAssertEqual(log.lines, accepted ? [] : ["list_translation stage=validate reason=quantity_mismatch attempt=1"], pair.0)
+            }
+        }
+    }
+
+    func testV8CompositeGrammarsDoNotDiscardUnitsSignsOrNotation() {
+        XCTAssertEqual(ListTranslationQuantities.comparison(source: "Weight 20K", translation: "重量20"), .mismatch)
+        for token in ["$199/year/s", "$199/year ⁿ", "$199/yearkg", "$199/year磅", "$199/year²",
+                      "20M/s", "20M ⁿ", "20KXYZ", "20Bkg", "#2079-9…kg", "#2079-9...ⁿ",
+                      "Dec 8, 2026–Jan 7, 2027 ⁿ", "Dec 8, 2026–Jan 7, 2027kg"] {
+            XCTAssertEqual(ListTranslationQuantities.comparison(source: token, translation: token), .sourceUncertain, token)
+        }
+        for (source, translated) in [("Join for $199/year", "199/年"), ("Join for $199/year", "199美元"),
+                                     ("Join for $199/year", "每年199日元"), ("Join for $199/year", "每年-199美元"),
+                                     ("Flat Rate CDN 1M", "固定费率 CDN 1"), ("Flat Rate CDN 1M", "固定费率 CDN 1B"),
+                                     ("Receipt #2079-9…", "收据 #2079-99…")] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), source)
+        }
+    }
+
+    func testV8FourVisibleNormalForeignRowsAllCountInConfirmation() async throws {
+        let pairs = [v8Pairs[0], v8Pairs[7], v8Pairs[10], ("Please review this report", "请审阅报告", "")]
+        let rows = pairs.enumerated().map { row("visible-\($0.offset)", $0.element.0, "Please reply") }
+        let frames = rows.enumerated().map { ListRowFrame(id: $0.element.id, minY: Double($0.offset * 100), maxY: Double(($0.offset + 1) * 100)) }
+            + [ListRowFrame(id: "sliver", minY: 399.9, maxY: 499.9), ListRowFrame(id: "49percent", minY: -51, maxY: 49)]
+        let ids = ListViewport.visibleIDs(frames, viewportMinY: 0, viewportMaxY: 400)
+        XCTAssertEqual(ids, rows.map(\.id))
+        var promptCalls = 0
+        let result = await ListBatchTranslator().run(rows: ListViewport.rows(ids: ids, candidates: rows), policy: policy,
+            configuration: config, cache: SQLiteTranslationCache(path: ":memory:"),
+            translator: SyntheticTranslator(replacements: Dictionary(uniqueKeysWithValues: pairs.map { ($0.0, $0.1) })),
+            confirm: { sending, skipped in promptCalls += 1; XCTAssertEqual(sending, 4); XCTAssertEqual(skipped, 0); return true })
+        XCTAssertEqual(promptCalls, 1)
+        XCTAssertEqual(result.requestCount, 4)
+        XCTAssertEqual(result.translations.count, 4)
+    }
+
+    func testV8DoesNotReuseV7ListCacheAndLeavesWholeMailAlone() async throws {
+        let item = row("v8-version", "Join for $199/year", "Please reply")
+        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v8:language-v2")
+        let hash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v7:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: hash, configuration: config)
+        let wholeKey = TranslationCacheKey(accountID: item.accountID, mailID: item.id, bodyHash: hash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let old = CachedTranslation(subject: "legacy", body: "legacy")
+        for key in [oldKey, wholeKey] { try await cache.put(old, for: try await cache.begin(key), validated: true) }
+        let result = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config, cache: cache,
+            translator: SyntheticTranslator(replacements: [item.subject: "每年199美元"]), confirm: { sending, _ in XCTAssertEqual(sending, 1); return true })
+        XCTAssertEqual(result.requestCount, 1)
+        XCTAssertEqual(result.translations[item.id]?.subject, "每年199美元")
+        let whole = try await cache.get(wholeKey)
+        XCTAssertEqual(whole, old)
+    }
+
     func testMixedScriptPositiveAndNegativeMatrix() {
         for text in ["Proton Unlimited 限时优惠 5 折", "iPhone 限时优惠 5 折", "Apple Watch 限时优惠 5 折", "这是一封中文邮件，请查看附件并回复，谢谢。", "這是一封中文郵件，請查看附件並回覆，謝謝。"] {
             XCTAssertFalse(TranslationLanguage.shouldTranslate(text), text)
@@ -575,7 +664,7 @@ extension SyntheticTranslationTests {
                                      ("29 seconds", "29"), ("Failed in 29", "29秒")] {
             XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated), source)
         }
-        for unit in ["磅", "吨", "斤", "两", "升", "毫升", "英里", "英寸", "英尺", "加仑", "盎司", "lbs", "lb", "oz", "mi", "yd", "ft", "gal", "pt", "XYZ", "dollars", "pounds", "ml", "K", "X的包裹", "lbs的包裹", "oz的包裹", "磅的包裹", "g\u{0302}", "m\u{0301}"] {
+        for unit in ["磅", "吨", "斤", "两", "升", "毫升", "英里", "英寸", "英尺", "加仑", "盎司", "lbs", "lb", "oz", "mi", "yd", "ft", "gal", "pt", "XYZ", "dollars", "pounds", "ml", "X的包裹", "lbs的包裹", "oz的包裹", "磅的包裹", "g\u{0302}", "m\u{0301}"] {
             XCTAssertEqual(ListTranslationQuantities.comparison(source: "Weight 20" + unit, translation: "20"), .sourceUncertain, unit)
         }
     }
@@ -763,7 +852,7 @@ extension SyntheticTranslationTests {
 
     func testV6CacheDoesNotReuseV5AndLeavesWholeMailAlone() async throws {
         let item = row("version", "for 2026", "Please reply")
-        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v7:language-v2")
+        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v8:language-v2")
         let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v5:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
         let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
         let wholeKey = TranslationCacheKey(accountID: item.accountID, mailID: item.id, bodyHash: oldHash, configuration: config)

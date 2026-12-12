@@ -79,19 +79,22 @@ enum ListTranslationQuantities {
 
     // These are closed grammars, not punctuation exemptions. Every consumed token is
     // retained with its type and complete identity, including date components and timezone.
-    private static func structured(_ raw: String, original: String) -> (String, [Quantity: Int]) {
+    private static func structured(_ raw: String, original: String, format: Format) -> (String, [Quantity: Int]) {
         let text = raw as NSString
         // Width folding above preserves UTF-16 offsets. Identifiers/hashes retain their
         // original characters; numeric formatting normalisation is not an ID exemption.
         let originalText = original as NSString
         var spans: [NSRange] = []
         var result: [Quantity: Int] = [:]
-        func extract(_ pattern: String, _ identity: (NSTextCheckingResult) -> Quantity?) {
+        func extract(_ pattern: String, allowsTrailingEllipsis: Bool = false, _ identity: (NSTextCheckingResult) -> Quantity?) {
             let regex = try! NSRegularExpression(pattern: pattern)
             for match in regex.matches(in: raw, range: NSRange(location: 0, length: text.length)) {
                 guard !spans.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
                       let token = identity(match) else { continue }
-                let tail = text.substring(from: NSMaxRange(match.range))
+                var tail = text.substring(from: NSMaxRange(match.range))
+                // Only a terminal identifier preview may end in an ellipsis. Never
+                // discard a number, unit, or notation following that ellipsis.
+                if allowsTrailingEllipsis, ["…", "..."].contains(tail.trimmingCharacters(in: .whitespacesAndNewlines)) { tail = "" }
                 if let first = tail.first, !first.isWhitespace, first.isLetter,
                    !ordinaryProse(String(unitToken(in: tail))) { continue }
                 let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,6 +115,65 @@ enum ListTranslationQuantities {
         // ASCII token boundaries prevent recognising a date/hash inside an unknown unit.
         let left = #"(?<![A-Za-z0-9_+−.$¥€£/-])"#
         let right = #"(?![A-Za-z0-9_./−+^-]|[\p{M}\p{Lm}\p{Sm}\p{No}])"#
+        // Closed price-per-period grammar. Bind the currency AND billing period to
+        // the complete signed decimal; annual/monthly prices cannot interchange.
+        let currencies = unitAliases.keys.filter { currencyUnits.contains(unitAliases[$0]!) }
+            .sorted { $0.count > $1.count }.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let amount = #"[+−-]?[0-9]+(?:[.,'’\u00a0\u202f][0-9]+)*"#
+        let periods = ["year": "year", "年": "year", "month": "month", "月": "month",
+                       "week": "week", "周": "week", "週": "week", "day": "day", "天": "day", "日": "day"]
+        let period = "(?:year|month|week|day|年|月|周|週|天|日)"
+        func price(_ value: String, _ currency: String, _ period: String) -> Quantity? {
+            guard let value = decimal(value, format: format), let currency = unitAliases[currency],
+                  let period = periods[period] else { return nil }
+            return Quantity(value: value, unit: currency + "/" + period)
+        }
+        extract(left + "([+−-]?)(" + currencies + ")\\s*(" + amount + ")\\s*/\\s*(" + period + ")" + right) { m in
+            // A sign may precede the currency OR amount, never both.
+            let sign = group(m, 1), value = group(m, 3)
+            guard sign.isEmpty || !["+", "−", "-"].contains(value.first.map(String.init) ?? "") else { return nil }
+            return price(sign + value, group(m, 2), group(m, 4))
+        }
+        extract(left + "(" + amount + ")\\s*(" + currencies + ")\\s*/\\s*(" + period + ")" + right) { m in
+            price(group(m, 1), group(m, 2), group(m, 3))
+        }
+        extract(left + "每(" + period + ")\\s*(" + amount + ")\\s*(" + currencies + ")" + right) { m in
+            price(group(m, 2), group(m, 3), group(m, 1))
+        }
+        // Scale letters are typed, case-sensitive quantities, not identifier exemptions.
+        extract(left + "(" + amount + ")([KMB])" + right) { m in
+            guard let value = decimal(group(m, 1), format: format) else { return nil }
+            return Quantity(value: value, unit: "scale:" + group(m, 2))
+        }
+
+        let monthNames = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+        let englishDate = #"(?i:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+[0-9]{1,2},?\s+[0-9]{4}"#
+        let chineseDate = #"[0-9]{4}\s*年\s*[0-9]{1,2}月\s*[0-9]{1,2}日"#
+        let isoDate = #"[0-9]{4}-[0-9]{2}-[0-9]{2}"#
+        let date = "(?:" + englishDate + "|" + chineseDate + "|" + isoDate + ")"
+        func dateIdentity(_ raw: String) -> String? {
+            let numbers = raw.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap(Int.init)
+            let year: Int, month: Int, day: Int
+            if let first = raw.first, first.isASCII, first.isLetter {
+                let name = raw.prefix(while: { $0.isLetter }).lowercased()
+                guard numbers.count == 2, let index = monthNames.firstIndex(where: { $0 == name || $0.prefix(3) == name }) else { return nil }
+                year = numbers[1]; month = index + 1; day = numbers[0]
+            } else {
+                guard numbers.count == 3 else { return nil }
+                year = numbers[0]; month = numbers[1]; day = numbers[2]
+            }
+            guard (1...12).contains(month), (1...31).contains(day) else { return nil }
+            return "\(year)-\(month)-\(day)"
+        }
+        // Consume the entire range, including its connector. This preserves endpoint
+        // order without treating arbitrary dashes or Unicode math as safe punctuation.
+        extract(left + "(" + date + ")\\s*(?:–|—|至|到| +to +| +- +)\\s*(" + date + ")" + right) { m in
+            guard let start = dateIdentity(group(m, 1)), let end = dateIdentity(group(m, 2)) else { return nil }
+            return Quantity(value: start + "/" + end, unit: "date-range")
+        }
+        extract(left + "(" + englishDate + ")" + right) { m in
+            dateIdentity(group(m, 1)).map { Quantity(value: $0, unit: "date") }
+        }
         extract(left + #"([0-9]{4})-([0-9]{2})-([0-9]{2})"# + right) { m in
             guard (1...12).contains(Int(group(m, 2)) ?? 0), (1...31).contains(Int(group(m, 3)) ?? 0) else { return nil }
             return Quantity(value: "\(integer(m, 1))-\(integer(m, 2))-\(integer(m, 3))", unit: "date")
@@ -142,8 +204,14 @@ enum ListTranslationQuantities {
         }
         extract(left + #"([0-9]{4})\s*年"# + right) { m in Quantity(value: integer(m, 1), unit: "calendar-year") }
         // Preserve the entire identifier body; only # <-> 编号 is an allowed spelling change.
-        extract(left + #"(?:#|编号\s*)([0-9]+(?:-[0-9]+)*)"# + right) { m in
+        extract(left + #"(?:#|编号\s*)([0-9]+(?:-[0-9]+)*)"# + "(?:" + right + #"|(?=\.\.\.\s*$))"#, allowsTrailingEllipsis: true) { m in
             Quantity(value: literal(m, 1), unit: "identifier")
+        }
+        // A truncated bare number still retains every available digit and its sign.
+        // Typed amounts/units cannot enter this grammar through the token boundary.
+        extract(left + "(" + amount + #")(?=…\s*$|\.\.\.\s*$)"#, allowsTrailingEllipsis: true) { m in
+            guard let value = decimal(group(m, 1), format: format) else { return nil }
+            return Quantity(value: value, unit: "")
         }
         extract(left + #"([A-Z]{2,10}-[0-9]+(?:-[0-9]+)+)"# + right) { m in
             Quantity(value: literal(m, 1), unit: "identifier")
@@ -177,6 +245,15 @@ enum ListTranslationQuantities {
     private static func ordinaryProse(_ token: String) -> Bool {
         guard !token.isEmpty else { return true }
         if unitAliases[token] != nil { return false }
+        // Preview ellipses may terminate ordinary prose, never a physical unit or
+        // unknown notation. Re-enter the same checks before accepting the base word.
+        for ellipsis in ["…", "..."] where token.hasSuffix(ellipsis) {
+            let base = String(token.dropLast(ellipsis.count))
+            return !base.isEmpty && ordinaryProse(base)
+        }
+        // A failed scale token cannot hide an attached unit as an ordinary word.
+        if let first = token.first, "KMB".contains(first), token.count > 1,
+           !ordinaryProse(String(token.dropFirst())) { return false }
         // Folding is used only to reject unit spellings, never to assign an identity:
         // e.g. MB and mb must not become interchangeable quantities.
         let folded = token.lowercased()
@@ -234,7 +311,7 @@ enum ListTranslationQuantities {
         // Reject unsupported numeric notation before masking structured identities: a
         // long scientific number can also happen to spell a mixed hexadecimal token.
         if normalized.range(of: #"(?<![A-Za-z0-9_])[0-9]+(?:\.[0-9]+)?[eE][+−-]?[0-9]+(?![A-Za-z0-9_])|[+−-]\s+[0-9]"#, options: .regularExpression) != nil { return nil }
-        let (text, structuredTokens) = structured(normalized, original: raw)
+        let (text, structuredTokens) = structured(normalized, original: raw, format: format)
         // Unhandled numeral systems cannot be silently ignored.
         if text.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) && !(48...57).contains($0.value) }) { return nil }
         let numberPattern = #"[+−-]?[0-9]+(?:[.,'’\u00a0\u202f][0-9]+)*"#

@@ -495,7 +495,7 @@ struct ListTranslationWindowRegression {
                 "Exact edge exclusion used the raw point coordinates, sampled together, and stayed on the same minY and viewport across repeated layout passes.",
                 "The same translated mail was read back from persistent FTS and agent.sock; raw socket JSON is in original-readback.json.",
                 "Proton folder changes during confirmation send nothing. A late return after an ignored cancellation is not cached or shown.",
-                "Strict intersection, including a partial overlap and excluding an exact edge, is asserted in ListBatchTranslationTests.",
+                "Half-row visibility (50% included, slivers excluded) is asserted in ListBatchTranslationTests.",
                 viewport.touching.isEmpty ? "This layout produced no exact edge-touch frame." : "Edge-touch frames were excluded from the request.",
                 "No real keychain, mailbox, or translation service was contacted.",
             ])
@@ -792,7 +792,7 @@ private func requireViewport(_ frames: FrameBox) throws -> ViewportSample {
 
 private func assertRequest(_ requested: Set<String>, viewport: ViewportSample, extraExcluded: [String], requirePartialRows: Bool = true) throws {
     let mailByID = Dictionary(uniqueKeysWithValues: fixtureMails.map { ($0.id, $0) })
-    for id in viewport.partial where requirePartialRows {
+    for id in viewport.partial where requirePartialRows && viewport.visible.contains(id) {
         guard let mail = mailByID[id], mail.accountID == allowed, mail.subject != "中文主题" else { continue }
         if extraExcluded.contains(mail.subject) { continue }
         guard requested.contains(mail.subject) else { fail("partial row \(mail.subject) was not requested") }

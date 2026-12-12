@@ -8,10 +8,10 @@ final class ListBatchTranslationTests: SyntheticPreferencesTestCase {
     func testVisibleBoundaryDropsOffscreenAndRowsOutsideTheCurrentList() {
         let frames = [
             ListRowFrame(id: "below", minY: 100, maxY: 140),
-            ListRowFrame(id: "partial-top", minY: -8, maxY: 6),
+            ListRowFrame(id: "partial-top", minY: -6, maxY: 8),
             ListRowFrame(id: "above", minY: -40, maxY: 0),
             ListRowFrame(id: "inside", minY: 20, maxY: 48),
-            ListRowFrame(id: "partial-bottom", minY: 96, maxY: 110),
+            ListRowFrame(id: "partial-bottom", minY: 90, maxY: 104),
             ListRowFrame(id: "inside", minY: 20, maxY: 48),
         ]
         let ids = ListViewport.visibleIDs(frames, viewportMinY: 0, viewportMaxY: 100)
@@ -24,41 +24,26 @@ final class ListBatchTranslationTests: SyntheticPreferencesTestCase {
         XCTAssertFalse(selected.contains { $0.id == "below" || $0.id == "filtered-out" || $0.id == "partial-bottom" })
     }
 
-    func testStrictIntersectionIncludesPartialRowsAndDropsExactEdges() {
-        let top = 0.0
-        let bottom = 329.0
-        let rowHeight = 71.0
-        for minY in [328.6, 328.9] {
-            let frame = ListRowFrame(id: "partial", minY: minY, maxY: minY + rowHeight)
-            XCTAssertTrue(ListViewport.overlapsViewport(frame, viewportMinY: top, viewportMaxY: bottom), "\(minY) was excluded")
-            XCTAssertFalse(ListViewport.touchesViewportBoundary(frame, viewportMinY: top, viewportMaxY: bottom), "\(minY) was treated as a mere edge")
-            XCTAssertEqual(ListViewport.visibleIDs([frame], viewportMinY: top, viewportMaxY: bottom), ["partial"])
+    func testHalfRowVisibilityIncludesFiftyPercentAndExcludesSlivers() {
+        for overlap in [0.1, 49.0, 50.0, 51.0, 100.0] {
+            for frame in [ListRowFrame(id: "edge", minY: 200 - overlap, maxY: 300 - overlap),
+                          ListRowFrame(id: "edge", minY: overlap - 100, maxY: overlap)] {
+                let expected = overlap >= 50
+                XCTAssertEqual(ListViewport.overlapsViewport(frame, viewportMinY: 0, viewportMaxY: 200), expected)
+                XCTAssertEqual(ListViewport.visibleIDs([frame, frame], viewportMinY: 0, viewportMaxY: 200), expected ? ["edge"] : [])
+                XCTAssertFalse(ListViewport.touchesViewportBoundary(frame, viewportMinY: 0, viewportMaxY: 200))
+            }
         }
-        let edge = ListRowFrame(id: "edge", minY: bottom, maxY: bottom + rowHeight)
-        for _ in 0..<2 {
-            XCTAssertFalse(ListViewport.overlapsViewport(edge, viewportMinY: top, viewportMaxY: bottom))
-            XCTAssertTrue(ListViewport.touchesViewportBoundary(edge, viewportMinY: top, viewportMaxY: bottom))
-            XCTAssertFalse(ListViewport.visibleIDs([edge], viewportMinY: top, viewportMaxY: bottom).contains("edge"))
+        for frame in [ListRowFrame(id: "edge", minY: -100, maxY: 0),
+                      ListRowFrame(id: "edge", minY: 200, maxY: 300)] {
+            XCTAssertTrue(ListViewport.touchesViewportBoundary(frame, viewportMinY: 0, viewportMaxY: 200))
+            XCTAssertEqual(ListViewport.visibleIDs([frame], viewportMinY: 0, viewportMaxY: 200), [])
         }
-        let below = ListRowFrame(id: "below", minY: 329.1, maxY: 329.1 + rowHeight)
-        XCTAssertFalse(ListViewport.overlapsViewport(below, viewportMinY: top, viewportMaxY: bottom))
-        XCTAssertFalse(ListViewport.touchesViewportBoundary(below, viewportMinY: top, viewportMaxY: bottom))
-
-        for overlap in [0.4, 0.1] {
-            let frame = ListRowFrame(id: "top-partial", minY: overlap - rowHeight, maxY: overlap)
-            XCTAssertTrue(ListViewport.overlapsViewport(frame, viewportMinY: top, viewportMaxY: bottom), "top overlap \(overlap) was excluded")
-            XCTAssertFalse(ListViewport.touchesViewportBoundary(frame, viewportMinY: top, viewportMaxY: bottom))
-            XCTAssertEqual(ListViewport.visibleIDs([frame], viewportMinY: top, viewportMaxY: bottom), ["top-partial"])
+        for (minY, maxY) in [(201.0, 301.0), (10, 10), (20, 10), (Double.nan, 100), (0, Double.infinity)] {
+            XCTAssertEqual(ListViewport.visibleIDs([.init(id: "bad", minY: minY, maxY: maxY)], viewportMinY: 0, viewportMaxY: 200), [])
         }
-        let topEdge = ListRowFrame(id: "top-edge", minY: -rowHeight, maxY: top)
-        for _ in 0..<2 {
-            XCTAssertFalse(ListViewport.overlapsViewport(topEdge, viewportMinY: top, viewportMaxY: bottom))
-            XCTAssertTrue(ListViewport.touchesViewportBoundary(topEdge, viewportMinY: top, viewportMaxY: bottom))
-            XCTAssertFalse(ListViewport.visibleIDs([topEdge], viewportMinY: top, viewportMaxY: bottom).contains("top-edge"))
-        }
-        let above = ListRowFrame(id: "above", minY: -rowHeight - 0.1, maxY: -0.1)
-        XCTAssertFalse(ListViewport.visibleIDs([above], viewportMinY: top, viewportMaxY: bottom).contains("above"))
-        XCTAssertFalse(ListViewport.touchesViewportBoundary(above, viewportMinY: top, viewportMaxY: bottom))
+        // A viewport shorter than half an oversized row cannot make that row readable.
+        XCTAssertFalse(ListViewport.overlapsViewport(.init(id: "tall", minY: -100, maxY: 300), viewportMinY: 0, viewportMaxY: 100))
     }
 
     func testMixedAccountsSkipDisabledRows() async {

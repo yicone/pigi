@@ -19,7 +19,22 @@ enum ListTranslationQuantities {
         let locale = sourceFormat(source)
         guard let original = quantities(source, format: locale) else { return .sourceUncertain }
         guard let translated = quantities(translation, format: locale) else { return .translationUncertain }
-        return original == translated ? .equal : .mismatch
+        if original == translated { return .equal }
+        // Bilingual addresses may repeat an ordinary integer. Only allow removal of
+        // duplicate occurrences, never a new value, an added occurrence, or a typed quantity.
+        let bilingual = source.range(of: "[A-Za-z]", options: .regularExpression) != nil
+            && source.range(of: "\\p{Han}", options: .regularExpression) != nil
+            && source.range(of: #"[0-9][.,'’\u00a0\u202f][0-9]"#, options: .regularExpression) == nil
+        let chineseTranslation = translation.range(of: "\\p{Han}", options: .regularExpression) != nil
+            && translation.range(of: "[A-Za-z]", options: .regularExpression) == nil
+        guard bilingual, chineseTranslation, Set(original.keys) == Set(translated.keys) else { return .mismatch }
+        return original.allSatisfy { quantity, count in
+            let other = translated[quantity]!
+            if quantity.unit.isEmpty, quantity.value.allSatisfy(\.isNumber) {
+                return other > 0 && other <= count
+            }
+            return other == count
+        } ? .equal : .mismatch
     }
 
     private enum Format { case decimalPoint, decimalComma, unknown }
@@ -50,6 +65,7 @@ enum ListTranslationQuantities {
         "km": "km", "公里": "km", "千米": "km", "m": "m", "米": "m", "cm": "cm", "厘米": "cm",
         "GB": "GB", "MB": "MB", "TB": "TB", "KB": "KB", "GB/s": "GB/s", "Mbps": "Mbps",
         "hours": "hour", "hour": "hour", "小时": "hour", "小時": "hour",
+        "seconds": "second", "second": "second", "sec": "second", "秒": "second",
         "days": "day", "day": "day", "天": "day", "months": "month", "month": "month", "个月": "month", "月": "month",
         "years": "year", "year": "year", "年": "year", "°C": "C", "℃": "C", "°F": "F", "℉": "F"
     ]
@@ -72,7 +88,7 @@ enum ListTranslationQuantities {
                       let token = identity(match) else { continue }
                 let tail = text.substring(from: NSMaxRange(match.range))
                 if let first = tail.first, !first.isWhitespace, first.isLetter,
-                   !proseBoundary(String(unitToken(in: tail))) { continue }
+                   !ordinaryProse(String(unitToken(in: tail))) { continue }
                 let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedTail.isEmpty, unitCharacter(in: trimmedTail, at: trimmedTail.startIndex) == .notation { continue }
                 spans.append(match.range)
@@ -113,7 +129,12 @@ enum ListTranslationQuantities {
             guard (1...12).contains(Int(group(m, 1)) ?? 0), (1...31).contains(Int(group(m, 2)) ?? 0) else { return nil }
             return Quantity(value: "\(integer(m, 1))-\(integer(m, 2))", unit: "month-day")
         }
-        extract(#"\bfor +([0-9]{4})"# + right) { m in Quantity(value: integer(m, 1), unit: "calendar-year") }
+        extract(#"\b(?:for|in) +([0-9]{4})"# + right) { m in
+            // A card ending in four digits is not a calendar expression.
+            let context = text.substring(to: m.range.location)
+            guard context.range(of: #"(?i:ending)\s+$"#, options: .regularExpression) == nil else { return nil }
+            return Quantity(value: integer(m, 1), unit: "calendar-year")
+        }
         extract(left + #"([0-9]{4})\s*年"# + right) { m in Quantity(value: integer(m, 1), unit: "calendar-year") }
         // Preserve the entire identifier body; only # <-> 编号 is an allowed spelling change.
         extract(left + #"(?:#|编号\s*)([0-9]+(?:-[0-9]+)*)"# + right) { m in
@@ -139,10 +160,59 @@ enum ListTranslationQuantities {
     }
 
     private static let proseWords: Set<String> = ["times", "items", "failed", "completed"]
-    private static let proseSuffixes: Set<String> = ["的", "了", "内", "次", "个", "条", "封", "项", "的卡"]
+    // High-risk unknown measurements remain unsupported, even if their values match.
+    private static let unsupportedUnits: Set<String> = [
+        "磅", "吨", "噸", "斤", "两", "兩", "升", "毫升", "英里", "英寸", "英尺", "加仑", "加侖", "盎司",
+        "lbs", "lb", "oz", "mi", "yd", "ft", "gal", "pt", "δραμ",
+        "pound", "pounds", "ounce", "ounces", "mile", "miles", "yard", "yards", "foot", "feet",
+        "inch", "inches", "gallon", "gallons", "liter", "liters", "litre", "litres", "ml", "l",
+        "dollar", "dollars", "yen", "yuan"
+    ]
 
-    private static func proseBoundary(_ token: String) -> Bool {
-        proseWords.contains(token) || proseSuffixes.contains(token)
+    private static func ordinaryProse(_ token: String) -> Bool {
+        guard !token.isEmpty else { return true }
+        if unitAliases[token] != nil { return false }
+        if unsupportedUnits.contains(where: { unit in
+            if unit.first?.isASCII == true {
+                guard token.hasPrefix(unit) else { return false }
+                let next = token.dropFirst(unit.count).first
+                return next == nil || next?.isASCII != true || next?.isLetter != true
+            }
+            let afterCounter = token.drop(while: { "个個次条條封项項".contains($0) })
+            return token.hasPrefix(unit) || afterCounter.hasPrefix(unit)
+        }) { return false }
+        // Known units cannot hide compounds, powers, or unknown continuations in prose.
+        if unitAliases.keys.contains(where: { unit in
+            guard token.unicodeScalars.starts(with: unit.unicodeScalars) else { return false }
+            // A single Latin letter can also start an ordinary word (messages, grams).
+            let continuation = token.unicodeScalars.dropFirst(unit.unicodeScalars.count).first
+            let hasMark = continuation.map {
+                [.nonspacingMark, .spacingMark, .enclosingMark].contains($0.properties.generalCategory)
+            } ?? false
+            return unit.count > 1 || unit.first?.isASCII != true || hasMark
+        }) { return false }
+        if token.range(of: "^[A-Z]{2,}|^[A-Z](?:$|[^A-Za-z])", options: .regularExpression) != nil { return false }
+        // Ordinary Latin/Han words (including proper names and apostrophes) are prose.
+        // Use the same Unicode classifier as unit scanning so marks cannot vanish here.
+        for index in token.indices {
+            if token[index] == "'" || token[index] == "’" { continue }
+            guard unitCharacter(in: token, at: index) == .word else { return false }
+            let c = token[index]
+            guard c.isASCII || String(c).range(of: "\\p{Latin}|\\p{Han}", options: .regularExpression) != nil else { return false }
+        }
+        return true
+    }
+
+    private static func suffixUnit(_ token: String) -> String? {
+        if unitAliases[token] != nil { return token }
+        // A Chinese unit can touch ordinary Chinese prose; unsupported unit extensions
+        // (公斤力 etc.) and Unicode notation are deliberately not treated as prose.
+        for unit in unitAliases.keys.sorted(by: { $0.count > $1.count }) where token.hasPrefix(unit) {
+            let rest = String(token.dropFirst(unit.count))
+            if rest.first.map({ String($0).range(of: "\\p{Han}", options: .regularExpression) != nil }) == true,
+               !rest.hasPrefix("力"), ordinaryProse(rest) { return unit }
+        }
+        return nil
     }
 
     private static func quantities(_ raw: String, format: Format) -> [Quantity: Int]? {
@@ -194,10 +264,8 @@ enum ListTranslationQuantities {
             let bareColon = proseWords.contains(String(unitToken(in: colonBody))) || ["失败", "完成"].contains(colonBody)
             var token = String(unitToken(in: after))
             if following.hasPrefix(":"), bareColon { token = "" }
-            if unitAliases[token] == nil, proseBoundary(token) { token = "" }
-            if let unit = units.first(where: { token.hasPrefix($0) && proseBoundary(String(token.dropFirst($0.count))) }) {
-                token = unit
-            }
+            if let unit = suffixUnit(token) { token = unit }
+            else if ordinaryProse(token) { token = "" }
             // Lookup the COMPLETE token. kg/s, m², 公斤力, etc. must not collapse to a
             // recognised prefix. Only explicitly supported complete units may be cached.
             let suffix = token.isEmpty ? nil : unitAliases[String(token)]

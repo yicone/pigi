@@ -121,7 +121,7 @@ public struct ListBatchOutcome: Sendable, Equatable {
 public enum ListTranslationCache {
     public static let mailIDPrefix = "list-preview:"
     /// List-only contract: row isolation / exact quantities / mixed-script language policy.
-    public static let strategyVersion = "row-v2:quantities-v5:language-v2"
+    public static let strategyVersion = "row-v2:quantities-v6:language-v2"
 
     public static func cacheMailID(_ mailID: String) -> String { mailIDPrefix + mailID }
 
@@ -167,21 +167,41 @@ public enum ListTranslationDisplay {
     }
 }
 
+/// Closed diagnostic vocabulary: no caller-provided text or error descriptions enter logs.
+enum ListTranslationStage: String { case cacheRead = "cache_read", preflight, transport, decode, validate, cacheWrite = "cache_write" }
+enum ListTranslationReason: String {
+    case cacheReadFailed = "cache_read_failed"
+    case sourceQuantityUncertain = "source_quantity_uncertain"
+    case translatorNotConfigured = "translator_not_configured"
+    case rateLimitedAborted = "rate_limited_aborted"
+    case transportRetriesExhausted = "transport_retries_exhausted"
+    case httpErrorNonRetryable = "http_error_non_retryable"
+    case responseSchemaInvalid = "response_schema_invalid"
+    case responseIDMismatch = "response_id_mismatch"
+    case translatedFieldBlank = "translated_field_blank"
+    case quantityMismatch = "quantity_mismatch"
+    case translatedQuantityUncertain = "translated_quantity_uncertain"
+    case cacheWriteFailed = "cache_write_failed"
+}
+
 /// Each request contains only one mail's eligible fields. Successful rows commit independently.
 /// `isCurrent` binds the run to the caller's generation; `isRowCurrent` binds each row to its source.
 @MainActor
 public struct ListBatchTranslator {
     public let concurrency: Int
     public let maxRetries: Int
+    private let log: any TranslationLogging
     private let sleep: @Sendable (TimeInterval) async throws -> Void
 
     public init(concurrency: Int = 4, maxRetries: Int = 2,
+                log: any TranslationLogging = TranslationOSLog(),
                 sleep: @escaping @Sendable (TimeInterval) async throws -> Void = {
                     try await Task.sleep(for: .seconds($0))
                 }) {
         self.concurrency = min(4, max(1, concurrency))
         self.maxRetries = min(2, max(0, maxRetries))
         self.sleep = sleep
+        self.log = log
     }
 
     public func run(
@@ -232,6 +252,7 @@ public struct ListBatchTranslator {
             } catch is CancellationError {
                 return .init(status: .cancelled, skipped: skipped)
             } catch {
+                record(.cacheRead, .cacheReadFailed)
                 failure = .network("缓存读取失败")
             }
         }
@@ -267,6 +288,7 @@ public struct ListBatchTranslator {
                     } catch is CancellationError {
                         cancelled = true
                     } catch {
+                        record(.cacheWrite, .cacheWriteFailed)
                         failure = .network("缓存写入失败或已失效")
                     }
                 }
@@ -292,6 +314,7 @@ public struct ListBatchTranslator {
         var response = RowResponse(item: item, rowToken: item.rowToken)
         guard ListTranslationQuantities.matches(source: item.row.subject, translation: item.row.subject),
               ListTranslationQuantities.matches(source: item.row.snippet, translation: item.row.snippet) else {
+            record(.preflight, .sourceQuantityUncertain)
             response.failure = .misaligned
             return response
         }
@@ -304,11 +327,23 @@ public struct ListBatchTranslator {
                 guard current() else { throw CancellationError() }
                 let byID = Dictionary(translated.map { ($0.id, $0.text) }, uniquingKeysWith: { first, _ in first })
                 guard translated.count == item.segments.count, byID.count == translated.count,
-                      Set(byID.keys) == Set(item.segments.map(\.id)),
-                      item.segments.allSatisfy({ source in
-                          guard let text = byID[source.id], !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-                          return ListTranslationQuantities.matches(source: source.text, translation: text)
-                      }) else { throw TranslationError.misaligned }
+                      Set(byID.keys) == Set(item.segments.map(\.id)) else {
+                    record(.decode, .responseIDMismatch, attempt: attempt + 1)
+                    response.failure = .misaligned; return response
+                }
+                for source in item.segments {
+                    let text = byID[source.id]!
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        record(.validate, .translatedFieldBlank, attempt: attempt + 1)
+                        response.failure = .misaligned; return response
+                    }
+                    let comparison = ListTranslationQuantities.comparison(source: source.text, translation: text)
+                    guard comparison == .equal else {
+                        let reason: ListTranslationReason = comparison == .translationUncertain ? .translatedQuantityUncertain : .quantityMismatch
+                        record(.validate, reason, attempt: attempt + 1)
+                        response.failure = .misaligned; return response
+                    }
+                }
                 response.value = .init(subject: item.subjectID.flatMap { byID[$0] } ?? item.row.subject,
                                        snippet: item.snippetID.flatMap { byID[$0] } ?? item.row.snippet,
                                        sourceHash: item.key.bodyHash)
@@ -319,6 +354,7 @@ public struct ListBatchTranslator {
                 let error = (error as? TranslationError) ?? .network("请求失败")
                 if error == .cancelled { response.cancelled = true; return response }
                 guard attempt < maxRetries, let delay = retryDelay(error, attempt: attempt) else {
+                    recordFailure(error, attempt: attempt + 1)
                     response.failure = error; return response
                 }
                 do { try await sleep(delay) }
@@ -326,6 +362,27 @@ public struct ListBatchTranslator {
             }
         }
         return response
+    }
+
+    private func record(_ stage: ListTranslationStage, _ reason: ListTranslationReason,
+                        attempt: Int = 0, httpStatus: Int? = nil) {
+        var line = "list_translation stage=\(stage.rawValue) reason=\(reason.rawValue) attempt=\(attempt)"
+        if let httpStatus { line += " http_status=\(httpStatus)" }
+        log.error(line)
+    }
+
+    private func recordFailure(_ error: TranslationError, attempt: Int) {
+        switch error {
+        case .notConfigured, .invalidBaseURL: record(.transport, .translatorNotConfigured, attempt: attempt)
+        case .invalidResponse: record(.decode, .responseSchemaInvalid, attempt: attempt)
+        case .misaligned: record(.decode, .responseIDMismatch, attempt: attempt)
+        case .rateLimited: record(.transport, .rateLimitedAborted, attempt: attempt, httpStatus: 429)
+        case .http(let status, _):
+            let reason: ListTranslationReason = status == 429 ? .rateLimitedAborted :
+                ((500...599).contains(status) ? .transportRetriesExhausted : .httpErrorNonRetryable)
+            record(.transport, reason, attempt: attempt, httpStatus: status)
+        default: record(.transport, .transportRetriesExhausted, attempt: attempt)
+        }
     }
 
     private func retryDelay(_ error: TranslationError, attempt: Int) -> TimeInterval? {

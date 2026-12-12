@@ -483,6 +483,187 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
     }
 }
 
+// ACM-1126: every new legal representation has a paired mutation. Exercise the
+// actual row pipeline/cache as well as the parser; all values below are synthetic.
+extension SyntheticTranslationTests {
+    private var structuredPairs: [(String, String, String)] { [
+        ("for 2026", "2026年", "2025年"),
+        ("for 2026", "2026 年", "2025 年"),
+        ("on 2026-12-11", "于2026-12-11", "于2026-12-12"),
+        ("on 2026-12-11", "2026年12月11日", "2025年12月11日"),
+        ("Dec 11", "12月11日", "12月12日"),
+        ("in 3 days", "3天内", "5天内"),
+        ("at 01:30", "01:30", "02:30"),
+        ("at 01:30 UTC", "01:30 UTC", "01:30 PST"),
+        ("at 01:30 utc", "01:30 utc", "01:30 pst"),
+        ("at 01:30:45 UTC", "01:30:45 UTC", "01:30:46 UTC"),
+        ("Receipt #2079-9123", "收据 #2079-9123", "收据 #2079-9124"),
+        ("Receipt #2079-9123", "收据 编号 2079-9123", "收据 编号 2079-9124"),
+        ("Receipt INV-2026-0042", "收据 INV-2026-0042", "收据 INV-2026-0043"),
+        ("Issue #42", "工单 编号 42", "工单 编号 43"),
+        ("Commit a1b2c3 failed", "提交 a1b2c3 失败", "提交 a1b2c4 失败"),
+        ("Commit a1b2e3 failed", "提交 a1b2e3 失败", "提交 a1b2e4 失败"),
+        ("Commit abcdef failed", "提交 abcdef 失败", "提交 abcdee 失败"),
+        ("Commit 123456 failed", "提交 123456 失败", "提交 123457 失败"),
+        ("2 times", "2次", "3次"),
+        ("5 items", "5个", "6个"),
+        ("Run 42 failed", "运行 42", "运行 43"),
+        ("Run 42: failed", "运行 42：失败", "运行 43：失败"),
+        ("ending in 1234", "尾号1234的卡", "尾号5678的卡"),
+        ("Payment USD 120.50 completed", "付款 120.50美元", "付款 120.51美元"),
+        ("Weight -1299.50 kg", "重量 -1299.50公斤", "重量 1299.50公斤"),
+    ] }
+
+    func testV6StructuredDateTimeIdentifierHashAndProsePairs() async throws {
+        for (index, pair) in structuredPairs.enumerated() {
+            for (translated, accepted) in [(pair.1, true), (pair.2, false)] {
+                XCTAssertEqual(ListTranslationQuantities.matches(source: pair.0, translation: translated), accepted, "pair \(index)")
+                // The extra text field makes numeric-only subjects eligible for row preflight.
+                let item = row("synthetic-v6-\(index)", pair.0, "Please reply")
+                let cache = SQLiteTranslationCache(path: ":memory:")
+                let log = V6Log()
+                let result = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                    cache: cache, translator: SyntheticTranslator(replacements: [pair.0: translated]), confirm: { _, _ in true })
+                XCTAssertEqual(result.translations[item.id] != nil, accepted, "pair \(index)")
+                let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+                XCTAssertEqual(hit != nil, accepted, "pair \(index)")
+                XCTAssertEqual(result.requestCount, 1, "pair \(index)")
+                XCTAssertEqual(log.lines, accepted ? [] : ["list_translation stage=validate reason=quantity_mismatch attempt=1"], "pair \(index)")
+            }
+        }
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "Enable 2FA", translation: "启用 2FA"))
+        XCTAssertTrue(ListTranslationQuantities.matches(source: "two-factor authentication", translation: "2FA"))
+    }
+
+    func testV6UnknownUnitsDecimalCurrencyAndUnicodeStillAbstain() async throws {
+        let pairs = [("Weight 20XYZ", "重量 99XYZ"), ("Weight 20磅", "重量 20吨"),
+                     ("Weight 20 lbs", "重量 20 kg"), ("Total 1299.50", "合计 1299.99"),
+                     ("Total $120.50", "合计 ¥120.50"), ("1.299", "1.299"),
+                     ("Weight 20kg ⁿ", "重量 20kg ᵐ"), ("Range 20-30 kg", "范围 20-30公斤")]
+        for (source, translated) in pairs {
+            let comparison = ListTranslationQuantities.comparison(source: source, translation: translated)
+            XCTAssertNotEqual(comparison, .equal)
+            let item = row("synthetic-rejection", source, "Please reply")
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let log = V6Log()
+            let result = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                cache: cache, translator: SyntheticTranslator(replacements: [source: translated]), confirm: { _, _ in true })
+            XCTAssertTrue(result.translations.isEmpty)
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertNil(hit)
+            let expected = comparison == .sourceUncertain ? "stage=preflight reason=source_quantity_uncertain attempt=0" : "stage=validate reason=quantity_mismatch attempt=1"
+            XCTAssertEqual(log.lines, ["list_translation " + expected])
+        }
+        for unit in ["磅", "吨", "斤", "两", "升", "英里", "lbs", "oz", "mi", "gal", "XYZ"] {
+            XCTAssertEqual(ListTranslationQuantities.comparison(source: "Weight 20" + unit, translation: "20"), .sourceUncertain)
+        }
+    }
+
+    func testV6StructuredTokensDoNotWeakenNotationAndLiteralIdentities() {
+        for (source, translated) in [("Receipt #2079-9123", "收据 #２０７９-９１２３"),
+                                     ("Commit a1b2c3 failed", "提交 ａ１ｂ２ｃ３ 失败"),
+                                     ("for 2026", "2026 years"), ("Value 1e3000", "值 1e3000"),
+                                     ("Run 42: kg", "运行 42: g"), ("5个月", "5个"),
+                                     ("Count 20个磅", "20个吨")] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: source, translation: translated))
+        }
+        for token in ["2026-12-11", "01:30 UTC", "#2079-9123", "INV-2026-0042", "a1b2c3"] {
+            for notation in ["ⁿ", "ᵐ", "\u{0302}", "kg", "磅", " / s"] {
+                let value = "Value " + token + notation
+                XCTAssertFalse(ListTranslationQuantities.matches(source: value, translation: value), "token notation must abstain: " + value)
+            }
+        }
+    }
+
+    func testV6DiagnosticStagesAreClosedAndContainNoPayload() async throws {
+        let cases: [(TranslationError, String)] = [
+            (.notConfigured, "stage=transport reason=translator_not_configured attempt=1"),
+            (.invalidBaseURL, "stage=transport reason=translator_not_configured attempt=1"),
+            (.rateLimited(retryAfter: 3600), "stage=transport reason=rate_limited_aborted attempt=1 http_status=429"),
+            (.timeout, "stage=transport reason=transport_retries_exhausted attempt=1"),
+            (.network("sensitive-body@example.invalid"), "stage=transport reason=transport_retries_exhausted attempt=1"),
+            (.http(status: 401, message: "sensitive-body@example.invalid"), "stage=transport reason=http_error_non_retryable attempt=1 http_status=401"),
+            (.http(status: 503, message: "private"), "stage=transport reason=transport_retries_exhausted attempt=1 http_status=503"),
+            (.invalidResponse, "stage=decode reason=response_schema_invalid attempt=1"),
+            (.misaligned, "stage=decode reason=response_id_mismatch attempt=1"),
+        ]
+        for (error, expected) in cases {
+            let log = V6Log()
+            _ = await ListBatchTranslator(maxRetries: 0, log: log).run(rows: [row("private-id")], policy: policy, configuration: config,
+                cache: SQLiteTranslationCache(path: ":memory:"), translator: SyntheticTranslator(failSubjects: ["Hello": [error]]), confirm: { _, _ in true })
+            XCTAssertEqual(log.lines, ["list_translation " + expected])
+        }
+        for (mode, reason) in [(SyntheticMalformedTranslator.Mode.crossRowIDs, "response_id_mismatch"), (.duplicateID, "response_id_mismatch"), (.emptyField, "translated_field_blank")] {
+            let log = V6Log()
+            _ = await ListBatchTranslator(log: log).run(rows: [row("private-id")], policy: policy, configuration: config,
+                cache: SQLiteTranslationCache(path: ":memory:"), translator: SyntheticMalformedTranslator(mode: mode), confirm: { _, _ in true })
+            XCTAssertEqual(log.lines, ["list_translation stage=\(mode == .emptyField ? "validate" : "decode") reason=\(reason) attempt=1"])
+        }
+        let log = V6Log()
+        _ = await ListBatchTranslator(log: log).run(rows: [row("private-id", "Weight 20kg", "")], policy: policy, configuration: config,
+            cache: SQLiteTranslationCache(path: ":memory:"), translator: SyntheticTranslator(replacements: ["Weight 20kg": "重量 20磅"]), confirm: { _, _ in true })
+        XCTAssertEqual(log.lines, ["list_translation stage=validate reason=translated_quantity_uncertain attempt=1"])
+        for fault in [V6CacheFault.get, .begin, .write] {
+            let cacheLog = V6Log()
+            _ = await ListBatchTranslator(log: cacheLog).run(rows: [row("private-id")], policy: policy, configuration: config,
+                cache: V6FaultCache(fault: fault), translator: SyntheticTranslator(), confirm: { _, _ in true })
+            XCTAssertEqual(cacheLog.lines, [fault == .write ? "list_translation stage=cache_write reason=cache_write_failed attempt=0" : "list_translation stage=cache_read reason=cache_read_failed attempt=0"])
+        }
+        let retryLog = V6Log()
+        _ = await ListBatchTranslator(log: retryLog, sleep: { _ in }).run(rows: [row("private-id")], policy: policy, configuration: config,
+            cache: SQLiteTranslationCache(path: ":memory:"), translator: SyntheticTranslator(failSubjects: ["Hello": [.timeout, .timeout, .timeout]]), confirm: { _, _ in true })
+        XCTAssertEqual(retryLog.lines, ["list_translation stage=transport reason=transport_retries_exhausted attempt=3"])
+    }
+
+    func testV6CacheDoesNotReuseV5AndLeavesWholeMailAlone() async throws {
+        let item = row("version", "for 2026", "Please reply")
+        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v6:language-v2")
+        let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v5:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
+        let wholeKey = TranslationCacheKey(accountID: item.accountID, mailID: item.id, bodyHash: oldHash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let oldValue = CachedTranslation(subject: "old", body: "old")
+        try await cache.put(oldValue, for: try await cache.begin(oldKey), validated: true)
+        try await cache.put(oldValue, for: try await cache.begin(wholeKey), validated: true)
+        let result = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config, cache: cache,
+            translator: SyntheticTranslator(replacements: [item.subject: "2026年"]), confirm: { _, _ in true })
+        XCTAssertEqual(result.requestCount, 1)
+        XCTAssertEqual(result.translations[item.id]?.subject, "2026年")
+        let whole = try await cache.get(wholeKey)
+        XCTAssertEqual(whole, oldValue)
+    }
+}
+
+private final class V6Log: TranslationLogging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    var lines: [String] { lock.lock(); defer { lock.unlock() }; return entries }
+    func info(_ message: String) { lock.lock(); defer { lock.unlock() }; entries.append(message) }
+    func error(_ message: String) { info(message) }
+}
+private enum V6CacheFault { case get, begin, write }
+private actor V6FaultCache: TranslationCache {
+    let fault: V6CacheFault
+    let memory = SQLiteTranslationCache(path: ":memory:")
+    init(fault: V6CacheFault) { self.fault = fault }
+    func get(_ key: TranslationCacheKey) async throws -> CachedTranslation? {
+        if fault == .get { throw TranslationError.network("private-account") }
+        return try await memory.get(key)
+    }
+    func begin(_ key: TranslationCacheKey) async throws -> SQLiteTranslationCache.Ticket {
+        if fault == .begin { throw TranslationError.network("private-account") }
+        return try await memory.begin(key)
+    }
+    func put(_ value: CachedTranslation, for ticket: SQLiteTranslationCache.Ticket, validated: Bool) async throws {
+        try await memory.put(value, for: ticket, validated: validated)
+    }
+    func putAll(_ entries: [(value: CachedTranslation, ticket: SQLiteTranslationCache.Ticket)], validated: Bool) async throws {
+        throw TranslationError.network("private-account")
+    }
+    func clear() async throws { try await memory.clear() }
+    func purge(accountID: String) async throws { try await memory.purge(accountID: accountID) }
+}
+
 private struct SyntheticPolicy: TranslationPolicy {
     func permission(forAccount accountID: String) -> TranslationPermission { .allowed }
 }

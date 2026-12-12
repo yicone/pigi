@@ -140,6 +140,15 @@ final class TranslationClientTests: SyntheticPreferencesTestCase {
         }
     }
 
+    func testHTTP200MalformedJSONDoesNotLogSuccess() async throws {
+        let log = CapturingTranslationLog()
+        let transport = FakeTransport()
+        transport.handler = { request in (Data("private malformed response".utf8), Self.response(200, url: request.url)) }
+        let translator = OpenAICompatibleTranslator(config: makeConfig(), keyStore: MemoryKeyStore(key), transport: transport, log: log)
+        await assertError(.invalidResponse) { try await translator.translate([TranslationSegment(id: 1, text: "private subject")]) }
+        XCTAssertTrue(log.snapshot().isEmpty)
+    }
+
     // MARK: Errors
 
     func testHTTPErrorStatusAndMessageHideKey() async throws {

@@ -10,10 +10,16 @@ enum ListTranslationQuantities {
     }
 
     static func matches(source: String, translation: String) -> Bool {
+        comparison(source: source, translation: translation) == .equal
+    }
+
+    enum Comparison { case equal, sourceUncertain, translationUncertain, mismatch }
+
+    static func comparison(source: String, translation: String) -> Comparison {
         let locale = sourceFormat(source)
-        guard let original = quantities(source, format: locale),
-              let translated = quantities(translation, format: locale) else { return false }
-        return original == translated
+        guard let original = quantities(source, format: locale) else { return .sourceUncertain }
+        guard let translated = quantities(translation, format: locale) else { return .translationUncertain }
+        return original == translated ? .equal : .mismatch
     }
 
     private enum Format { case decimalPoint, decimalComma, unknown }
@@ -50,23 +56,114 @@ enum ListTranslationQuantities {
 
     private static let currencyUnits: Set<String> = ["USD", "EUR", "GBP", "yen-or-yuan", "CNY", "JPY", "CAD", "AUD", "CHF", "SGD", "HKD", "NZD", "KRW", "INR"]
 
+    // These are closed grammars, not punctuation exemptions. Every consumed token is
+    // retained with its type and complete identity, including date components and timezone.
+    private static func structured(_ raw: String, original: String) -> (String, [Quantity: Int]) {
+        let text = raw as NSString
+        // Width folding above preserves UTF-16 offsets. Identifiers/hashes retain their
+        // original characters; numeric formatting normalisation is not an ID exemption.
+        let originalText = original as NSString
+        var spans: [NSRange] = []
+        var result: [Quantity: Int] = [:]
+        func extract(_ pattern: String, _ identity: (NSTextCheckingResult) -> Quantity?) {
+            let regex = try! NSRegularExpression(pattern: pattern)
+            for match in regex.matches(in: raw, range: NSRange(location: 0, length: text.length)) {
+                guard !spans.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
+                      let token = identity(match) else { continue }
+                let tail = text.substring(from: NSMaxRange(match.range))
+                if let first = tail.first, !first.isWhitespace, first.isLetter,
+                   !proseBoundary(String(unitToken(in: tail))) { continue }
+                let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTail.isEmpty, unitCharacter(in: trimmedTail, at: trimmedTail.startIndex) == .notation { continue }
+                spans.append(match.range)
+                result[token, default: 0] += 1
+            }
+        }
+        func group(_ match: NSTextCheckingResult, _ index: Int) -> String {
+            match.range(at: index).location == NSNotFound ? "" : text.substring(with: match.range(at: index))
+        }
+        func literal(_ match: NSTextCheckingResult, _ index: Int) -> String {
+            originalText.substring(with: match.range(at: index))
+        }
+        func integer(_ match: NSTextCheckingResult, _ index: Int) -> String {
+            String(Int(group(match, index)) ?? 0)
+        }
+        // ASCII token boundaries prevent recognising a date/hash inside an unknown unit.
+        let left = #"(?<![A-Za-z0-9_+−.$¥€£/-])"#
+        let right = #"(?![A-Za-z0-9_./−+^-]|[\p{M}\p{Lm}\p{Sm}\p{No}])"#
+        extract(left + #"([0-9]{4})-([0-9]{2})-([0-9]{2})"# + right) { m in
+            guard (1...12).contains(Int(group(m, 2)) ?? 0), (1...31).contains(Int(group(m, 3)) ?? 0) else { return nil }
+            return Quantity(value: "\(integer(m, 1))-\(integer(m, 2))-\(integer(m, 3))", unit: "date")
+        }
+        extract(left + #"([0-9]{4})\s*年\s*([0-9]{1,2})月\s*([0-9]{1,2})日"# + right) { m in
+            guard (1...12).contains(Int(group(m, 2)) ?? 0), (1...31).contains(Int(group(m, 3)) ?? 0) else { return nil }
+            return Quantity(value: "\(integer(m, 1))-\(integer(m, 2))-\(integer(m, 3))", unit: "date")
+        }
+        extract(left + #"([0-9]{2}):([0-9]{2})(?::([0-9]{2}))?(?:[ \t]+((?i:UTC|GMT|PST|PDT|MST|MDT|CST|CDT|EST|EDT|CET|CEST|EET|EEST|JST|KST|IST|HKT|SGT|AEST|AEDT)|[A-Z]{2,5}))?+"# + right) { m in
+            guard (0...23).contains(Int(group(m, 1)) ?? -1), (0...59).contains(Int(group(m, 2)) ?? -1),
+                  group(m, 3).isEmpty || (0...59).contains(Int(group(m, 3)) ?? -1) else { return nil }
+            return Quantity(value: "\(integer(m, 1)):\(integer(m, 2)):\(group(m, 3).isEmpty ? "absent" : integer(m, 3)):\(group(m, 4))", unit: "time")
+        }
+        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        extract(left + #"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +([0-9]{1,2})"# + right) { m in
+            guard (1...31).contains(Int(group(m, 2)) ?? 0) else { return nil }
+            return Quantity(value: "\(months.firstIndex(of: group(m, 1))! + 1)-\(integer(m, 2))", unit: "month-day")
+        }
+        extract(left + #"([0-9]{1,2})月\s*([0-9]{1,2})日"# + right) { m in
+            guard (1...12).contains(Int(group(m, 1)) ?? 0), (1...31).contains(Int(group(m, 2)) ?? 0) else { return nil }
+            return Quantity(value: "\(integer(m, 1))-\(integer(m, 2))", unit: "month-day")
+        }
+        extract(#"\bfor +([0-9]{4})"# + right) { m in Quantity(value: integer(m, 1), unit: "calendar-year") }
+        extract(left + #"([0-9]{4})\s*年"# + right) { m in Quantity(value: integer(m, 1), unit: "calendar-year") }
+        // Preserve the entire identifier body; only # <-> 编号 is an allowed spelling change.
+        extract(left + #"(?:#|编号\s*)([0-9]+(?:-[0-9]+)*)"# + right) { m in
+            Quantity(value: literal(m, 1), unit: "identifier")
+        }
+        extract(left + #"([A-Z]{2,10}-[0-9]+(?:-[0-9]+)+)"# + right) { m in
+            Quantity(value: literal(m, 1), unit: "identifier")
+        }
+        // Mixed hex needs both letters and digits. Pure hex requires explicit hash context
+        // on BOTH sides; otherwise an ordinary number remains an ordinary quantity.
+        extract(left + #"([0-9a-f]{6,40})"# + right) { m in
+            let value = group(m, 1)
+            let context = text.substring(to: m.range.location)
+            let explicit = context.range(of: #"(?:[Cc]ommit|[Hh]ash|提交|哈希)\s*$"#, options: .regularExpression) != nil
+            guard (value.contains(where: { $0.isNumber }) && value.contains(where: { $0.isLetter })) || explicit else { return nil }
+            return Quantity(value: literal(m, 1), unit: "hash")
+        }
+        let masked = NSMutableString(string: raw)
+        for span in spans.sorted(by: { $0.location > $1.location }) {
+            masked.replaceCharacters(in: span, with: String(repeating: " ", count: span.length))
+        }
+        return (masked as String, result)
+    }
+
+    private static let proseWords: Set<String> = ["times", "items", "failed", "completed"]
+    private static let proseSuffixes: Set<String> = ["的", "了", "内", "次", "个", "条", "封", "项", "的卡"]
+
+    private static func proseBoundary(_ token: String) -> Bool {
+        proseWords.contains(token) || proseSuffixes.contains(token)
+    }
+
     private static func quantities(_ raw: String, format: Format) -> [Quantity: Int]? {
         // Fold only fullwidth ASCII and ideographic space. ICU width transforms can
         // canonically erase letterlike symbols (K -> K) before notation classification.
-        let text = String(String.UnicodeScalarView(raw.unicodeScalars.map { scalar in
+        let normalized = String(String.UnicodeScalarView(raw.unicodeScalars.map { scalar in
             if (0xFF01...0xFF5E).contains(scalar.value) { return UnicodeScalar(scalar.value - 0xFEE0)! }
             if scalar.value == 0x3000 { return UnicodeScalar(0x20)! }
             return scalar
         }))
-        // Unsupported scientific notation and spaced signs are uncertain, never truncated.
-        if text.range(of: #"[0-9](?:\.[0-9]+)?[eE][+−-]?[0-9]+|[+−-]\s+[0-9]"#, options: .regularExpression) != nil { return nil }
+        // Reject unsupported numeric notation before masking structured identities: a
+        // long scientific number can also happen to spell a mixed hexadecimal token.
+        if normalized.range(of: #"(?<![A-Za-z0-9_])[0-9]+(?:\.[0-9]+)?[eE][+−-]?[0-9]+(?![A-Za-z0-9_])|[+−-]\s+[0-9]"#, options: .regularExpression) != nil { return nil }
+        let (text, structuredTokens) = structured(normalized, original: raw)
         // Unhandled numeral systems cannot be silently ignored.
         if text.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) && !(48...57).contains($0.value) }) { return nil }
         let numberPattern = #"[+−-]?[0-9]+(?:[.,'’\u00a0\u202f][0-9]+)*"#
         guard let regex = try? NSRegularExpression(pattern: numberPattern) else { return nil }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        var result: [Quantity: Int] = [:]
+        var result = structuredTokens
         let units = unitAliases.keys.sorted { $0.count > $1.count }
         for match in matches {
             let preceding = ns.substring(to: match.range.location).last
@@ -91,7 +188,16 @@ enum ListTranslationQuantities {
                 let rest = before.dropLast(unit.count)
                 return unit.first?.isASCII != true || unit.first?.isLetter != true || rest.last?.isLetter != true
             }
-            let token = unitToken(in: after)
+            // A colon directly after a bare run number is a prose separator only
+            // before a closed status word. Colons inside/after units remain unknown notation.
+            let colonBody = following.hasPrefix(":") ? following.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let bareColon = proseWords.contains(String(unitToken(in: colonBody))) || ["失败", "完成"].contains(colonBody)
+            var token = String(unitToken(in: after))
+            if following.hasPrefix(":"), bareColon { token = "" }
+            if unitAliases[token] == nil, proseBoundary(token) { token = "" }
+            if let unit = units.first(where: { token.hasPrefix($0) && proseBoundary(String(token.dropFirst($0.count))) }) {
+                token = unit
+            }
             // Lookup the COMPLETE token. kg/s, m², 公斤力, etc. must not collapse to a
             // recognised prefix. Only explicitly supported complete units may be cached.
             let suffix = token.isEmpty ? nil : unitAliases[String(token)]

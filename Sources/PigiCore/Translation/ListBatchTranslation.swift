@@ -124,7 +124,7 @@ public struct ListBatchOutcome: Sendable, Equatable {
 public enum ListTranslationCache {
     public static let mailIDPrefix = "list-preview:"
     /// List-only contract: row isolation / exact quantities / mixed-script language policy.
-    public static let strategyVersion = "row-v2:quantities-v7:language-v2"
+    public static let strategyVersion = "row-v2:quantities-v8:language-v2"
 
     public static func cacheMailID(_ mailID: String) -> String { mailIDPrefix + mailID }
 

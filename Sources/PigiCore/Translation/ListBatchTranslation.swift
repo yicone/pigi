@@ -124,7 +124,7 @@ public struct ListBatchOutcome: Sendable, Equatable {
 public enum ListTranslationCache {
     public static let mailIDPrefix = "list-preview:"
     /// List-only contract: row isolation / exact quantities / mixed-script language policy.
-    public static let strategyVersion = "row-v2:quantities-v8:language-v2"
+    public static let strategyVersion = "row-v2:quantities-v9:language-v2"
 
     public static func cacheMailID(_ mailID: String) -> String { mailIDPrefix + mailID }
 
@@ -215,7 +215,8 @@ public struct ListBatchTranslator {
         translator: any SegmentTranslator,
         confirm: @escaping @MainActor (_ sending: Int, _ skipped: Int) async -> Bool,
         isCurrent: (@MainActor () -> Bool)? = nil,
-        isRowCurrent: (@MainActor (ListTranslationRow) -> Bool)? = nil
+        isRowCurrent: (@MainActor (ListTranslationRow) -> Bool)? = nil,
+        onCacheHit: (@MainActor (ListTranslationRow, ListRowTranslation) -> Void)? = nil
     ) async -> ListBatchOutcome {
         func current(_ row: ListTranslationRow) -> Bool {
             !Task.isCancelled && isCurrent?() != false && isRowCurrent?(row) != false
@@ -226,51 +227,66 @@ public struct ListBatchTranslator {
         var seen = Set<String>()
         var failure: TranslationError?
         var nextID = 1
-        for row in rows {
-            guard seen.insert(row.id).inserted else { continue }
-            guard current(row) else { continue }
-            let permission = policy.permission(forAccount: row.accountID)
-            guard permission == .allowed else {
-                skipped.append(ListTranslationSkip(mailID: row.id, accountID: row.accountID, permission: permission))
-                continue
-            }
-            var segments: [TranslationSegment] = []
-            let subjectID = TranslationLanguage.shouldTranslate(row.subject) ? nextID : nil
-            if let subjectID { segments.append(.init(id: subjectID, text: row.subject)); nextID += 1 }
-            let snippetID = TranslationLanguage.shouldTranslate(row.snippet) ? nextID : nil
-            if let snippetID { segments.append(.init(id: snippetID, text: row.snippet)); nextID += 1 }
-            guard !segments.isEmpty else { continue }
-            let key = ListTranslationCache.key(row: row, configuration: configuration)
-            do {
-                let hit = try await cache.get(key)
+        var summary = PreparationSummary(visible: Set(rows.map(\.id)).count)
+        do {
+            defer { log.info(summary.line) }
+            for row in rows {
+                guard seen.insert(row.id).inserted else { continue }
                 guard current(row) else { continue }
-                if let hit {
-                    translations[row.id] = .init(subject: hit.subject, snippet: hit.body, sourceHash: key.bodyHash)
-                } else {
-                    // Pure source validation precedes both confirmation and ticket allocation.
-                    guard ListTranslationQuantities.matches(source: row.subject, translation: row.subject),
-                          ListTranslationQuantities.matches(source: row.snippet, translation: row.snippet) else {
-                        record(.preflight, .sourceQuantityUncertain)
-                        failure = .misaligned
-                        continue
-                    }
-                    // All tickets precede ALL requests. A clear/purge must also invalidate queued rows.
-                    let ticket = try await cache.begin(key)
-                    pending.append(PendingRow(row: row, rowToken: UUID(), key: key, ticket: ticket,
-                                              segments: segments, subjectID: subjectID, snippetID: snippetID))
+                let permission = policy.permission(forAccount: row.accountID)
+                guard permission == .allowed else {
+                    summary.permissionSkipped += 1
+                    skipped.append(ListTranslationSkip(mailID: row.id, accountID: row.accountID, permission: permission))
+                    continue
                 }
-            } catch is CancellationError {
-                return .init(status: .cancelled, skipped: skipped)
-            } catch {
-                record(.cacheRead, .cacheReadFailed)
-                failure = .network("缓存读取失败")
+                var segments: [TranslationSegment] = []
+                let subjectID = TranslationLanguage.shouldTranslate(row.subject) ? nextID : nil
+                if let subjectID { segments.append(.init(id: subjectID, text: row.subject)); nextID += 1 }
+                let snippetID = TranslationLanguage.shouldTranslate(row.snippet) ? nextID : nil
+                if let snippetID { segments.append(.init(id: snippetID, text: row.snippet)); nextID += 1 }
+                guard !segments.isEmpty else { summary.languageSkipped += 1; continue }
+                let key = ListTranslationCache.key(row: row, configuration: configuration)
+                do {
+                    let hit = try await cache.get(key)
+                    guard current(row) else { continue }
+                    if let hit {
+                        let value = ListRowTranslation(subject: hit.subject, snippet: hit.body, sourceHash: key.bodyHash)
+                        translations[row.id] = value
+                        summary.cached += 1
+                        // Synchronous MainActor delivery: do not wait for confirmation or network work.
+                        onCacheHit?(row, value)
+                    } else {
+                        // Pure source validation precedes both confirmation and ticket allocation.
+                        guard ListTranslationQuantities.matches(source: row.subject, translation: row.subject),
+                              ListTranslationQuantities.matches(source: row.snippet, translation: row.snippet) else {
+                            summary.preflightRejected += 1
+                            record(.preflight, .sourceQuantityUncertain)
+                            failure = .misaligned
+                            continue
+                        }
+                        // All tickets precede ALL requests. A clear/purge must also invalidate queued rows.
+                        let ticket = try await cache.begin(key)
+                        pending.append(PendingRow(row: row, rowToken: UUID(), key: key, ticket: ticket,
+                                                  segments: segments, subjectID: subjectID, snippetID: snippetID))
+                    }
+                } catch is CancellationError {
+                    return .init(status: .cancelled, skipped: skipped)
+                } catch {
+                    summary.cacheFailed += 1
+                    record(.cacheRead, .cacheReadFailed)
+                    failure = .network("缓存读取失败")
+                }
             }
+            guard !Task.isCancelled, isCurrent?() != false else { return .init(status: .cancelled, skipped: skipped) }
+            pending.removeAll { !current($0.row) }
+            summary.pending = pending.count
         }
-        guard !Task.isCancelled, isCurrent?() != false else { return .init(status: .cancelled, skipped: skipped) }
-        pending.removeAll { !current($0.row) }
         if !pending.isEmpty {
-            guard await confirm(pending.count, skipped.count), !Task.isCancelled, isCurrent?() != false else {
-                return .init(status: .cancelled, skipped: skipped)
+            let accepted = await confirm(pending.count, skipped.count)
+            guard !Task.isCancelled, isCurrent?() != false else { return .init(status: .cancelled, skipped: skipped) }
+            guard accepted else {
+                translations = translations.filter { id, _ in rows.first(where: { $0.id == id }).map(current) == true }
+                return .init(status: .cancelled, translations: translations, skipped: skipped)
             }
         }
         var requestCount = 0
@@ -318,6 +334,21 @@ public struct ListBatchTranslator {
             (cancelled ? .cancelled : (failure != nil ? .failed : .empty))
         return .init(status: status, translations: translations, skipped: skipped,
                      requestCount: requestCount, failure: failure)
+    }
+
+    /// A closed, exhaustive partition of unique visible rows. No content or identifiers.
+    private struct PreparationSummary {
+        var visible: Int
+        var cached = 0
+        var languageSkipped = 0
+        var permissionSkipped = 0
+        var preflightRejected = 0
+        var cacheFailed = 0
+        var pending = 0
+        var line: String {
+            let invalidated = visible - cached - languageSkipped - permissionSkipped - preflightRejected - cacheFailed - pending
+            return "list_translation_prepare visible=\(visible) cached=\(cached) lang_skipped=\(languageSkipped) perm_skipped=\(permissionSkipped) preflight_rejected=\(preflightRejected) cache_failed=\(cacheFailed) invalidated=\(invalidated) pending=\(pending)"
+        }
     }
 
     private func translateRow(_ item: PendingRow, translator: any SegmentTranslator,

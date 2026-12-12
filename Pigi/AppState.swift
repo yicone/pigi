@@ -822,6 +822,13 @@ final class AppState {
                 isRowCurrent: { row in
                     self.mails.contains { $0.id == row.id && $0.accountID == row.accountID
                         && $0.subject == row.subject && $0.snippet == row.snippet }
+                },
+                onCacheHit: { row, value in
+                    guard !Task.isCancelled, self.listTranslationGeneration == generation,
+                          self.mails.contains(where: { $0.id == row.id && $0.accountID == row.accountID
+                              && $0.subject == row.subject && $0.snippet == row.snippet }),
+                          value.sourceHash == ListTranslationCache.sourceHash(subject: row.subject, snippet: row.snippet) else { return }
+                    self.listTranslations[row.id] = value
                 })
             guard !Task.isCancelled, self.listTranslationGeneration == generation else { return }
             self.applyListTranslation(outcome)

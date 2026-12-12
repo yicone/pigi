@@ -10,6 +10,157 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         .init(id: id, accountID: account, subject: subject, snippet: snippet)
     }
 
+    func testV9ReceiptPrefixesAndSafeSeparatorsCacheOnlyExactIdentifiers() async throws {
+        let source = "Receipt #3141-5926-5358"
+        let translations = ["收据 编号：3141-5926-5358", "收据 编号:3141-5926-5358",
+                            "收据 编号 3141-5926-5358", "收据号 3141-5926-5358",
+                            "收据号：3141-5926-5358", "订单号: 3141-5926-5358", "单号3141-5926-5358",
+                            "收据 3141-5926-5358", "收据 #3141-5926-5358"]
+        var pairs = translations.map { (source, $0) }
+        pairs += [(source + ": payment", "收据 编号：3141-5926-5358：已付款"),
+                  (source + " : payment", "收据号 3141-5926-5358 : 已付款"),
+                  (source + " / #2718-2818-2845", "收据 3141-5926-5358 / 2718-2818-2845"),
+                  (source + " / #2718-2818-2845: payment", "订单号3141-5926-5358 / 单号：2718-2818-2845：已付款")]
+        for (index, pair) in pairs.enumerated() {
+            let mutations = [pair.1, pair.1.replacingOccurrences(of: "5358", with: "5359")]
+                + (pair.1.contains("2845") ? [pair.1.replacingOccurrences(of: "2845", with: "2846")] : [])
+            for (variant, translated) in mutations.enumerated() {
+                let item = row("receipt-\(index)", pair.0, "Please reply")
+                let cache = SQLiteTranslationCache(path: ":memory:")
+                let log = V6Log()
+                let result = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                    cache: cache, translator: SyntheticTranslator(replacements: [pair.0: translated]),
+                    confirm: { sending, _ in XCTAssertEqual(sending, 1); return true })
+                XCTAssertEqual(result.requestCount, 1, pair.0)
+                XCTAssertEqual(result.translations[item.id]?.subject, variant == 0 ? translated : nil, translated)
+                let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+                XCTAssertEqual(hit?.subject, variant == 0 ? translated : nil, translated)
+                XCTAssertEqual(log.lines, variant == 0 ? [] : ["list_translation stage=validate reason=quantity_mismatch attempt=1"], translated)
+            }
+        }
+    }
+
+    func testV9IdentifierGrammarNeverExemptsOtherNotationOrChangesDigits() {
+        for token in ["-1299.50", "01:30", "$199/year", "20-30", "20XYZ", "1.299",
+                      "#3141-5926-5358-", "#3141-5926-5358/20kg", "#3141-5926-5358 / 20kg",
+                      "#3141-5926-5358:01:30", "#3141-5926-5358: payment ⁿ",
+                      "#3141-5926-5358: kg/s", "#3141-5926-5358 : 20", "#3141-5926-5358ⁿ"] {
+            if ["-1299.50", "01:30", "$199/year"].contains(token) {
+                XCTAssertTrue(ListTranslationQuantities.matches(source: token, translation: token), token)
+            } else {
+                XCTAssertFalse(ListTranslationQuantities.matches(source: token, translation: token), token)
+            }
+        }
+        for translated in ["收据 3141-5926-5359", "收据 3141-5926-05358", "收据 ３１４１-5926-5358",
+                           "收据 3141-5926-5358: -1299.50", "收据 3141-5926-5358 / 20"] {
+            XCTAssertFalse(ListTranslationQuantities.matches(source: "Receipt #3141-5926-5358", translation: translated), translated)
+        }
+        XCTAssertFalse(ListTranslationQuantities.matches(source: "Amount -1299.50", translation: "金额 1299.50"))
+        XCTAssertFalse(ListTranslationQuantities.matches(source: "At 01:30", translation: "在 01:31"))
+        XCTAssertFalse(ListTranslationQuantities.matches(source: "$199/year", translation: "$199/month"))
+    }
+
+    func testV9CacheHitDeliveredBeforeConfirmationAndRetainedAfterDeclineWithNoRequests() async throws {
+        let cached = row("cached-private-id", "Private cached subject", "Private cached snippet")
+        let pending = row("pending-private-id", "Private pending subject", "Private pending snippet")
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let key = ListTranslationCache.key(row: cached, configuration: config)
+        try await cache.put(CachedTranslation(subject: "已缓存主题", body: "已缓存摘要"), for: try await cache.begin(key), validated: true)
+        let translator = SyntheticTranslator()
+        var display: [String: ListRowTranslation] = [:]
+        var confirmed = false
+        let result = await ListBatchTranslator().run(rows: [cached, pending], policy: policy, configuration: config,
+            cache: cache, translator: translator, confirm: { sending, skipped in
+                confirmed = true
+                XCTAssertEqual(sending, 1); XCTAssertEqual(skipped, 0)
+                XCTAssertEqual(display[cached.id]?.subject, "已缓存主题")
+                return false
+            }, onCacheHit: { item, value in
+                XCTAssertFalse(confirmed)
+                display[item.id] = value
+            })
+        XCTAssertTrue(confirmed)
+        XCTAssertEqual(result.status, .cancelled)
+        XCTAssertEqual(result.translations, display)
+        XCTAssertEqual(display[cached.id]?.snippet, "已缓存摘要")
+        XCTAssertNil(display[pending.id])
+        XCTAssertEqual(result.requestCount, 0)
+        let calls = await translator.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testV9LateCacheHitCannotReachDisplayAfterCancellationViewOrSourceChange() async throws {
+        for mode in 0..<3 {
+            let item = row("late-cache", "Private subject", "Private snippet")
+            let started = expectation(description: "cache read suspended")
+            let cache = V9GatedCache(started: started)
+            var generationCurrent = true
+            var sourceCurrent = true
+            var deliveries = 0
+            let task = Task { @MainActor in
+                await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+                    cache: cache, translator: SyntheticTranslator(), confirm: { _, _ in XCTFail("stale hit must not prompt"); return false },
+                    isCurrent: { generationCurrent }, isRowCurrent: { _ in sourceCurrent },
+                    onCacheHit: { _, _ in deliveries += 1 })
+            }
+            await fulfillment(of: [started], timeout: 2)
+            if mode == 0 { task.cancel() }
+            if mode == 1 { generationCurrent = false }
+            if mode == 2 { sourceCurrent = false }
+            await cache.resume()
+            let result = await task.value
+            XCTAssertEqual(deliveries, 0)
+            XCTAssertTrue(result.translations.isEmpty)
+            XCTAssertEqual(result.requestCount, 0)
+        }
+    }
+
+    func testV9PreparationSummaryIsOneClosedNumericPartitionBeforeConfirmation() async throws {
+        let cached = row("secret-id", "Secret subject", "Secret snippet", account: "secret@example.invalid")
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        try await cache.put(CachedTranslation(subject: "保密译文", body: "保密摘要"),
+            for: try await cache.begin(ListTranslationCache.key(row: cached, configuration: config)), validated: true)
+        let log = V6Log()
+        let rows = [cached, cached, row("language", "这是一封中文邮件，请查看附件并回复，谢谢。", "这是一封中文邮件，请查看附件并回复，谢谢。"), row("denied", account: "blocked.invalid"),
+                    row("uncertain", "Weight 20XYZ"), row("pending")]
+        _ = await ListBatchTranslator(log: log).run(rows: rows, policy: V9CountingPolicy(), configuration: config,
+            cache: cache, translator: SyntheticTranslator(), confirm: { sending, skipped in
+                XCTAssertEqual(sending, 1); XCTAssertEqual(skipped, 1)
+                XCTAssertEqual(log.infoLines, ["list_translation_prepare visible=5 cached=1 lang_skipped=1 perm_skipped=1 preflight_rejected=1 cache_failed=0 invalidated=0 pending=1"])
+                return false
+            })
+        XCTAssertEqual(log.infoLines.count, 1)
+        let pattern = #"^list_translation_prepare visible=[0-9]+ cached=[0-9]+ lang_skipped=[0-9]+ perm_skipped=[0-9]+ preflight_rejected=[0-9]+ cache_failed=[0-9]+ invalidated=[0-9]+ pending=[0-9]+$"#
+        XCTAssertNotNil(log.infoLines.first?.range(of: pattern, options: .regularExpression))
+        for secret in [cached.id, cached.accountID, cached.subject, cached.snippet, "保密译文", "保密摘要"] {
+            XCTAssertFalse((log.infoLines + log.lines).joined().contains(secret))
+        }
+        for fault in [V6CacheFault.get, .begin] {
+            let failedLog = V6Log()
+            _ = await ListBatchTranslator(log: failedLog).run(rows: [row("fault")], policy: policy, configuration: config,
+                cache: V6FaultCache(fault: fault), translator: SyntheticTranslator(), confirm: { _, _ in XCTFail("failed cache must not prompt"); return false })
+            XCTAssertEqual(failedLog.infoLines, ["list_translation_prepare visible=1 cached=0 lang_skipped=0 perm_skipped=0 preflight_rejected=0 cache_failed=1 invalidated=0 pending=0"])
+        }
+    }
+
+    func testV9DoesNotReuseV8ListCacheAndLeavesWholeMailAlone() async throws {
+        let item = row("v9-version", "Receipt #3141-5926-5358", "Please reply")
+        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v9:language-v2")
+        let hash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v8:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
+        let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: hash, configuration: config)
+        let wholeKey = TranslationCacheKey(accountID: item.accountID, mailID: item.id, bodyHash: hash, configuration: config)
+        let cache = SQLiteTranslationCache(path: ":memory:")
+        let old = CachedTranslation(subject: "legacy", body: "legacy")
+        for key in [oldKey, wholeKey] { try await cache.put(old, for: try await cache.begin(key), validated: true) }
+        let result = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config, cache: cache,
+            translator: SyntheticTranslator(replacements: [item.subject: "收据 3141-5926-5358"]), confirm: { sending, _ in XCTAssertEqual(sending, 1); return true },
+            onCacheHit: { _, _ in XCTFail("v8 entry must miss") })
+        XCTAssertEqual(result.requestCount, 1)
+        XCTAssertEqual(result.translations[item.id]?.subject, "收据 3141-5926-5358")
+        let whole = try await cache.get(wholeKey)
+        XCTAssertEqual(whole, old)
+    }
+
     private var v8Pairs: [(String, String, String)] { [
         ("Join for $199/year", "199美元/年", "299美元/年"),
         ("Join for $199/year", "每年199美元", "199美元/月"),
@@ -84,7 +235,7 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
 
     func testV8DoesNotReuseV7ListCacheAndLeavesWholeMailAlone() async throws {
         let item = row("v8-version", "Join for $199/year", "Please reply")
-        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v8:language-v2")
+        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v9:language-v2")
         let hash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v7:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
         let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: hash, configuration: config)
         let wholeKey = TranslationCacheKey(accountID: item.accountID, mailID: item.id, bodyHash: hash, configuration: config)
@@ -852,7 +1003,7 @@ extension SyntheticTranslationTests {
 
     func testV6CacheDoesNotReuseV5AndLeavesWholeMailAlone() async throws {
         let item = row("version", "for 2026", "Please reply")
-        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v8:language-v2")
+        XCTAssertEqual(ListTranslationCache.strategyVersion, "row-v2:quantities-v9:language-v2")
         let oldHash = TranslationCacheKey.sourceHash(subject: "row-v2:quantities-v5:language-v2\n" + item.subject, body: item.snippet, isHTML: false)
         let oldKey = TranslationCacheKey(accountID: item.accountID, mailID: ListTranslationCache.cacheMailID(item.id), bodyHash: oldHash, configuration: config)
         let wholeKey = TranslationCacheKey(accountID: item.accountID, mailID: item.id, bodyHash: oldHash, configuration: config)
@@ -872,9 +1023,11 @@ extension SyntheticTranslationTests {
 private final class V6Log: TranslationLogging, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String] = []
+    private var summaries: [String] = []
     var lines: [String] { lock.lock(); defer { lock.unlock() }; return entries }
-    func info(_ message: String) { lock.lock(); defer { lock.unlock() }; entries.append(message) }
-    func error(_ message: String) { info(message) }
+    var infoLines: [String] { lock.lock(); defer { lock.unlock() }; return summaries }
+    func info(_ message: String) { lock.lock(); defer { lock.unlock() }; summaries.append(message) }
+    func error(_ message: String) { lock.lock(); defer { lock.unlock() }; entries.append(message) }
 }
 private enum V6CacheFault { case get, begin, write }
 private actor V6FaultCache: TranslationCache {
@@ -979,4 +1132,25 @@ private struct SyntheticMalformedTranslator: SegmentTranslator {
         case .duplicateID: return segments.map { .init(id: segments[0].id, text: $0.text) }
         }
     }
+}
+
+private struct V9CountingPolicy: TranslationPolicy {
+    func permission(forAccount accountID: String) -> TranslationPermission { accountID == "blocked.invalid" ? .disabled : .allowed }
+}
+
+/// Returns a cached value even after cancellation to exercise the caller's stale-hit guard.
+private actor V9GatedCache: TranslationCache {
+    private let started: XCTestExpectation
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(started: XCTestExpectation) { self.started = started }
+    func get(_ key: TranslationCacheKey) async throws -> CachedTranslation? {
+        await withCheckedContinuation { continuation in self.continuation = continuation; started.fulfill() }
+        return CachedTranslation(subject: "缓存主题", body: "缓存摘要")
+    }
+    func resume() { continuation?.resume(); continuation = nil }
+    func begin(_ key: TranslationCacheKey) async throws -> SQLiteTranslationCache.Ticket { throw CancellationError() }
+    func put(_ value: CachedTranslation, for ticket: SQLiteTranslationCache.Ticket, validated: Bool) async throws { throw CancellationError() }
+    func putAll(_ entries: [(value: CachedTranslation, ticket: SQLiteTranslationCache.Ticket)], validated: Bool) async throws { throw CancellationError() }
+    func clear() async throws {}
+    func purge(accountID: String) async throws {}
 }

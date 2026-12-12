@@ -86,20 +86,45 @@ enum ListTranslationQuantities {
         let originalText = original as NSString
         var spans: [NSRange] = []
         var result: [Quantity: Int] = [:]
-        func extract(_ pattern: String, allowsTrailingEllipsis: Bool = false, _ identity: (NSTextCheckingResult) -> Quantity?) {
+        let identifierPrefix = #"(?:#\s*|(?:编号|收据号|订单号|单号)\s*:?\s*)"#
+        let identifierBody = #"[0-9]+(?:-[0-9]+)*"#
+        // Bare identifiers need at least three groups; a two-number range is not an ID.
+        let bareIdentifier = #"[0-9]+(?:-[0-9]+){2,}"#
+        let identifierEnd = #"(?![A-Za-z0-9_./−+^-]|[\p{M}\p{Lm}\p{Sm}\p{No}])"#
+        let nextIdentifier = "(?:" + identifierPrefix + identifierBody + "|" + bareIdentifier + ")" + identifierEnd
+        let slashSeparator = try! NSRegularExpression(pattern: #"^[ \t]+/[ \t]+(?="# + nextIdentifier + ")")
+        let colonSeparator = try! NSRegularExpression(pattern: #"^[ \t]*:[ \t]*(?=[\p{Latin}\p{Han}])"#)
+        func extract(_ pattern: String, allowsTrailingEllipsis: Bool = false, allowsIdentifierSeparators: Bool = false, _ identity: (NSTextCheckingResult) -> Quantity?) {
             let regex = try! NSRegularExpression(pattern: pattern)
             for match in regex.matches(in: raw, range: NSRange(location: 0, length: text.length)) {
                 guard !spans.contains(where: { NSIntersectionRange($0, match.range).length > 0 }),
                       let token = identity(match) else { continue }
                 var tail = text.substring(from: NSMaxRange(match.range))
+                var consumed = match.range
+                var followedByIdentifier = false
+                if allowsIdentifierSeparators {
+                    let range = NSRange(location: 0, length: (tail as NSString).length)
+                    // Consume separators only AFTER a complete ID. Slash requires another
+                    // complete ID; colon requires prose, never another number/time/price.
+                    if let separator = slashSeparator.firstMatch(in: tail, range: range) {
+                        consumed.length += separator.range.length
+                        tail = (tail as NSString).substring(from: separator.range.length)
+                        followedByIdentifier = true
+                    } else if let separator = colonSeparator.firstMatch(in: tail, range: range) {
+                        let rest = (tail as NSString).substring(from: separator.range.length)
+                        guard ordinaryProse(String(unitToken(in: rest))) else { continue }
+                        consumed.length += separator.range.length
+                        tail = rest
+                    }
+                }
                 // Only a terminal identifier preview may end in an ellipsis. Never
                 // discard a number, unit, or notation following that ellipsis.
                 if allowsTrailingEllipsis, ["…", "..."].contains(tail.trimmingCharacters(in: .whitespacesAndNewlines)) { tail = "" }
-                if let first = tail.first, !first.isWhitespace, first.isLetter,
+                if !followedByIdentifier, let first = tail.first, !first.isWhitespace, first.isLetter,
                    !ordinaryProse(String(unitToken(in: tail))) { continue }
                 let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedTail.isEmpty, unitCharacter(in: trimmedTail, at: trimmedTail.startIndex) == .notation { continue }
-                spans.append(match.range)
+                if !followedByIdentifier, !trimmedTail.isEmpty, unitCharacter(in: trimmedTail, at: trimmedTail.startIndex) == .notation { continue }
+                spans.append(consumed)
                 result[token, default: 0] += 1
             }
         }
@@ -203,8 +228,14 @@ enum ListTranslationQuantities {
             return Quantity(value: integer(m, 1), unit: "calendar-year")
         }
         extract(left + #"([0-9]{4})\s*年"# + right) { m in Quantity(value: integer(m, 1), unit: "calendar-year") }
-        // Preserve the entire identifier body; only # <-> 编号 is an allowed spelling change.
-        extract(left + #"(?:#|编号\s*)([0-9]+(?:-[0-9]+)*)"# + "(?:" + right + #"|(?=\.\.\.\s*$))"#, allowsTrailingEllipsis: true) { m in
+        // Prefix spelling may change; the original identifier body is always exact.
+        let identifierRight = "(?:" + right + #"|(?=\.\.\.\s*$))"#
+        extract(left + identifierPrefix + "(" + identifierBody + ")" + identifierRight,
+                allowsTrailingEllipsis: true, allowsIdentifierSeparators: true) { m in
+            Quantity(value: literal(m, 1), unit: "identifier")
+        }
+        extract(left + "(" + bareIdentifier + ")" + identifierRight,
+                allowsTrailingEllipsis: true, allowsIdentifierSeparators: true) { m in
             Quantity(value: literal(m, 1), unit: "identifier")
         }
         // A truncated bare number still retains every available digit and its sign.

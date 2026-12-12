@@ -274,12 +274,14 @@ struct ListTranslationWindowRegression {
         try await press(window, identifier: "mail.list.translation")
         try await wait("confirmation dialog did not appear") { buttonExists(window, title: "发送并翻译") }
         guard translator.calls.isEmpty else { fail("the confirmation dialog sent a request before acceptance") }
+        guard state.listTranslations["mail-0"]?.subject == "已缓存主题" else { fail("cache hit was not shown before confirmation") }
         save(window, evidence.appendingPathComponent("02-confirm.png"))
         try await press(window, title: "取消", skipIdentifiers: ["mail.list.translation.cancel"])
         try await wait("cancel did not return the list to idle") { !state.listTranslationBusy && state.listTranslationPrompt == nil }
         guard translator.calls.isEmpty else { fail("cancelling the confirmation sent a request") }
         save(window, evidence.appendingPathComponent("03-after-cancel.png"))
-        print("PASS: confirmation cancel performed zero requests")
+        guard state.listTranslations["mail-0"]?.subject == "已缓存主题" else { fail("confirmation cancel discarded the cached display") }
+        print("PASS: cache hit displayed before confirmation and survived cancel with zero requests")
 
         let pinned = try await pinExactEdge(window: window, host: host, frames: frames, id: "mail-4")
         let edge = sampleViewport(frames)

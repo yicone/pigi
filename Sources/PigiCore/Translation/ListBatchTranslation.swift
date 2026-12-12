@@ -29,10 +29,13 @@ public struct ListRowFrame: Sendable, Equatable, Identifiable {
 }
 
 public enum ListViewport {
-    /// A row is visible when its original point span overlaps the viewport, including a partial edge.
-    /// A row that only touches the boundary, or sits fully outside, is not visible.
+    /// A readable row has at least half of its height inside the viewport.
+    /// Pre-rendered rows and slivers at either edge do not count toward confirmation.
     public static func overlapsViewport(_ frame: ListRowFrame, viewportMinY: Double, viewportMaxY: Double) -> Bool {
-        frame.maxY > frame.minY && frame.minY < viewportMaxY && frame.maxY > viewportMinY
+        guard frame.minY.isFinite, frame.maxY.isFinite, viewportMinY.isFinite, viewportMaxY.isFinite,
+              frame.maxY > frame.minY, viewportMaxY > viewportMinY else { return false }
+        let overlap = min(frame.maxY, viewportMaxY) - max(frame.minY, viewportMinY)
+        return overlap > 0 && overlap >= (frame.maxY - frame.minY) / 2
     }
 
     /// True when an edge lies on the viewport boundary and the row does not overlap it.
@@ -121,7 +124,7 @@ public struct ListBatchOutcome: Sendable, Equatable {
 public enum ListTranslationCache {
     public static let mailIDPrefix = "list-preview:"
     /// List-only contract: row isolation / exact quantities / mixed-script language policy.
-    public static let strategyVersion = "row-v2:quantities-v6:language-v2"
+    public static let strategyVersion = "row-v2:quantities-v7:language-v2"
 
     public static func cacheMailID(_ mailID: String) -> String { mailIDPrefix + mailID }
 
@@ -244,6 +247,13 @@ public struct ListBatchTranslator {
                 if let hit {
                     translations[row.id] = .init(subject: hit.subject, snippet: hit.body, sourceHash: key.bodyHash)
                 } else {
+                    // Pure source validation precedes both confirmation and ticket allocation.
+                    guard ListTranslationQuantities.matches(source: row.subject, translation: row.subject),
+                          ListTranslationQuantities.matches(source: row.snippet, translation: row.snippet) else {
+                        record(.preflight, .sourceQuantityUncertain)
+                        failure = .misaligned
+                        continue
+                    }
                     // All tickets precede ALL requests. A clear/purge must also invalidate queued rows.
                     let ticket = try await cache.begin(key)
                     pending.append(PendingRow(row: row, rowToken: UUID(), key: key, ticket: ticket,
@@ -257,6 +267,7 @@ public struct ListBatchTranslator {
             }
         }
         guard !Task.isCancelled, isCurrent?() != false else { return .init(status: .cancelled, skipped: skipped) }
+        pending.removeAll { !current($0.row) }
         if !pending.isEmpty {
             guard await confirm(pending.count, skipped.count), !Task.isCancelled, isCurrent?() != false else {
                 return .init(status: .cancelled, skipped: skipped)
@@ -312,12 +323,6 @@ public struct ListBatchTranslator {
     private func translateRow(_ item: PendingRow, translator: any SegmentTranslator,
                               current: @MainActor () -> Bool) async -> RowResponse {
         var response = RowResponse(item: item, rowToken: item.rowToken)
-        guard ListTranslationQuantities.matches(source: item.row.subject, translation: item.row.subject),
-              ListTranslationQuantities.matches(source: item.row.snippet, translation: item.row.snippet) else {
-            record(.preflight, .sourceQuantityUncertain)
-            response.failure = .misaligned
-            return response
-        }
         for attempt in 0...maxRetries {
             guard current() else { response.cancelled = true; return response }
             do {

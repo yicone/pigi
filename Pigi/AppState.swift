@@ -779,6 +779,8 @@ final class AppState {
         stopListTranslation(clearBusy: false)
         let generation = UUID()
         listTranslationGeneration = generation
+        // Shared 2A geometry excludes rows with less than half their height visible.
+        // The batch runner removes uncertain sources before asking for confirmation.
         let ids = ListViewport.visibleIDs(frames, viewportMinY: 0, viewportMaxY: Double(viewportHeight))
         let rows = ListViewport.rows(ids: ids, candidates: visibleMails.map {
             ListTranslationRow(id: $0.id, accountID: $0.accountID, subject: $0.subject, snippet: $0.snippet)

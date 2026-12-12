@@ -153,7 +153,8 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         }
         for (source, translated) in [("Weight 20kg .", "重量 20公斤 。"), ("Weight (20kg )", "重量（20公斤 ）"), ("Weight 20\nkg", "重量 20\n公斤"),
                                      ("20 GB and 30 MB", "20 GB 和 30 MB"),
-            ("5 widgets", "5"), // Ordinary nouns no longer masquerade as unknown units. ("Speed 20GB/s", "速度 20GB/s"),
+                                     ("5 widgets", "5"), // Ordinary nouns no longer masquerade as unknown units.
+                                     ("Speed 20GB/s", "速度 20GB/s"),
                                      ("Enable 2FA", "启用 2FA")] {
             XCTAssertTrue(ListTranslationQuantities.matches(source: source, translation: translated), source)
         }
@@ -576,6 +577,63 @@ extension SyntheticTranslationTests {
         }
         for unit in ["磅", "吨", "斤", "两", "升", "毫升", "英里", "英寸", "英尺", "加仑", "盎司", "lbs", "lb", "oz", "mi", "yd", "ft", "gal", "pt", "XYZ", "dollars", "pounds", "ml", "K", "X的包裹", "lbs的包裹", "oz的包裹", "磅的包裹", "g\u{0302}", "m\u{0301}"] {
             XCTAssertEqual(ListTranslationQuantities.comparison(source: "Weight 20" + unit, translation: "20"), .sourceUncertain, unit)
+        }
+    }
+
+    func testUnitCaseVariantsNeverLoseUnitsOrWriteCache() async throws {
+        for unit in ["Lbs", "Pounds", "Kg", "Oz", "Mi", "Gal", "kG", "LBS", "pOuNdS", "Hours", "gB"] {
+            for gap in ["", " "] {
+                let source = "Weight 20" + gap + unit
+                XCTAssertEqual(ListTranslationQuantities.comparison(source: source, translation: "重量 20"), .sourceUncertain, source)
+                let item = row("case-variant", source, "Please reply")
+                let cache = SQLiteTranslationCache(path: ":memory:")
+                let fake = SyntheticTranslator(replacements: [source: "重量 20"])
+                let log = V6Log()
+                let result = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                    cache: cache, translator: fake, confirm: { _, _ in XCTFail("uncertain unit must not prompt"); return true })
+                XCTAssertTrue(result.translations.isEmpty, source)
+                XCTAssertEqual(result.requestCount, 0, source)
+                let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+                XCTAssertNil(hit, source)
+                let calls = await fake.calls
+                XCTAssertTrue(calls.isEmpty, source)
+                XCTAssertEqual(log.lines, ["list_translation stage=preflight reason=source_quantity_uncertain attempt=0"])
+            }
+        }
+        // Canonical supported units retain their identity; mixed-case aliases cannot
+        // be introduced by a response either. Ordinary proper names remain legal.
+        for (source, translated, accepted) in [("Weight 20 kg", "重量 20公斤", true),
+                                               ("Weight 20 kg", "重量 20Kg", false),
+                                               ("Weight 20 kg", "重量 20Lbs", false),
+                                               ("Speed 20GB/s", "速度 20GB/s", true),
+                                               ("1 Queen's Road", "皇后大道中1号", true)] {
+            let item = row("case-pair", source, "Please reply")
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let result = await ListBatchTranslator().run(rows: [item], policy: policy, configuration: config,
+                cache: cache, translator: SyntheticTranslator(replacements: [source: translated]), confirm: { _, _ in true })
+            XCTAssertEqual(result.translations[item.id] != nil, accepted, source)
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertEqual(hit != nil, accepted, source)
+        }
+    }
+
+    func testDuplicateIntegerMergeRejectsEveryForeignLetterScript() async throws {
+        let source = "Please visit 1 Queen's Road ... 1號"
+        for translated in ["皇后大道中1号", "1号 Срочно", "1号 かな", "1号 カナ", "1号 مرحبا", "1号 한글", "1号 é", "1号 Hello"] {
+            let accepted = translated == "皇后大道中1号"
+            XCTAssertEqual(ListTranslationQuantities.matches(source: source, translation: translated), accepted, translated)
+            let item = row("script-pair", source, "Please reply")
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let log = V6Log()
+            let result = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                cache: cache, translator: SyntheticTranslator(replacements: [source: translated]), confirm: { sending, _ in
+                    XCTAssertEqual(sending, 1); return true
+                })
+            XCTAssertEqual(result.requestCount, 1)
+            XCTAssertEqual(result.translations[item.id] != nil, accepted, translated)
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertEqual(hit != nil, accepted, translated)
+            XCTAssertEqual(log.lines, accepted ? [] : ["list_translation stage=validate reason=quantity_mismatch attempt=1"])
         }
     }
 

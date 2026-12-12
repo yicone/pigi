@@ -26,7 +26,12 @@ enum ListTranslationQuantities {
             && source.range(of: "\\p{Han}", options: .regularExpression) != nil
             && source.range(of: #"[0-9][.,'’\u00a0\u202f][0-9]"#, options: .regularExpression) == nil
         let chineseTranslation = translation.range(of: "\\p{Han}", options: .regularExpression) != nil
-            && translation.range(of: "[A-Za-z]", options: .regularExpression) == nil
+            && translation.unicodeScalars.allSatisfy { scalar in
+                // Han plus non-letter punctuation/digits only. Reject foreign letters
+                // and combining marks regardless of script, including non-ASCII Latin.
+                guard CharacterSet.letters.contains(scalar) || CharacterSet.nonBaseCharacters.contains(scalar) else { return true }
+                return String(scalar).range(of: "\\p{Han}", options: .regularExpression) != nil
+            }
         guard bilingual, chineseTranslation, Set(original.keys) == Set(translated.keys) else { return .mismatch }
         return original.allSatisfy { quantity, count in
             let other = translated[quantity]!
@@ -172,10 +177,13 @@ enum ListTranslationQuantities {
     private static func ordinaryProse(_ token: String) -> Bool {
         guard !token.isEmpty else { return true }
         if unitAliases[token] != nil { return false }
+        // Folding is used only to reject unit spellings, never to assign an identity:
+        // e.g. MB and mb must not become interchangeable quantities.
+        let folded = token.lowercased()
         if unsupportedUnits.contains(where: { unit in
             if unit.first?.isASCII == true {
-                guard token.hasPrefix(unit) else { return false }
-                let next = token.dropFirst(unit.count).first
+                guard folded.hasPrefix(unit.lowercased()) else { return false }
+                let next = folded.dropFirst(unit.count).first
                 return next == nil || next?.isASCII != true || next?.isLetter != true
             }
             let afterCounter = token.drop(while: { "个個次条條封项項".contains($0) })
@@ -183,7 +191,7 @@ enum ListTranslationQuantities {
         }) { return false }
         // Known units cannot hide compounds, powers, or unknown continuations in prose.
         if unitAliases.keys.contains(where: { unit in
-            guard token.unicodeScalars.starts(with: unit.unicodeScalars) else { return false }
+            guard folded.unicodeScalars.starts(with: unit.lowercased().unicodeScalars) else { return false }
             // A single Latin letter can also start an ordinary word (messages, grams).
             let continuation = token.unicodeScalars.dropFirst(unit.unicodeScalars.count).first
             let hasMark = continuation.map {

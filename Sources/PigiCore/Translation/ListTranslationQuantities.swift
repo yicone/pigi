@@ -109,7 +109,7 @@ enum ListTranslationQuantities {
         let currency = alternatives(currencies)
         let unit = alternatives(physicalUnits)
         let period = alternatives(periods)
-        let numbers = try! NSRegularExpression(pattern: #"[+−-]?\p{Nd}+(?:[.,'’\u00a0\u202f]\p{Nd}+)*(?:[eE][+−-]?\p{Nd}+)?"#)
+        let numbers = try! NSRegularExpression(pattern: #"[+−-]?(?:\p{Nd}+(?:[.,'’\u00a0\u202f]\p{Nd}+)*|[.,]\p{Nd}+(?:[.,'’\u00a0\u202f]\p{Nd}+)*)(?:[eE][+−-]?\p{Nd}+)?"#)
         var result: [Quantity: Int] = [:]
         for match in numbers.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
             let before = ns.substring(to: match.range.location)
@@ -209,6 +209,15 @@ enum ListTranslationQuantities {
         var number = raw.replacingOccurrences(of: "−", with: "-")
         var sign = ""
         if number.hasPrefix("-") || number.hasPrefix("+") { sign = String(number.removeFirst()) }
+        // A leading decimal separator cannot be a thousands separator. Keep that
+        // explicit format even for three fractional digits or decimal-comma sources.
+        let decimalFormat: Format
+        if number.hasPrefix(".") || number.hasPrefix(",") {
+            decimalFormat = number.hasPrefix(".") ? .decimalPoint : .decimalComma
+            number = "0" + number
+        } else {
+            decimalFormat = format
+        }
         // Space/apostrophe grouping has one explicit purpose and must be grouped in threes.
         for separator in ["'", "’", "\u{00a0}", "\u{202f}"] where number.contains(separator) {
             let groups = number.components(separatedBy: separator)
@@ -232,15 +241,17 @@ enum ListTranslationQuantities {
             let separator: Character = dots > 0 ? "." : ","
             let parts = number.split(separator: separator, omittingEmptySubsequences: false)
             if parts.count > 2 {
-                guard format != .unknown,
-                      (format == .decimalPoint ? separator == "," : separator == "."),
+                guard decimalFormat != .unknown,
+                      (decimalFormat == .decimalPoint ? separator == "," : separator == "."),
                       let parsed = grouped(number, separator: separator) else { return nil }
                 integer = parsed
             } else {
                 guard parts.count == 2, !parts[1].isEmpty else { return nil }
-                if parts[1].count == 3 {
-                    guard format != .unknown else { return nil }
-                    if format == .decimalPoint ? separator == "," : separator == "." {
+                // A zero integer part denotes a fraction, not a thousands group;
+                // .500 and 0.500 must keep the same value in either source locale.
+                if parts[1].count == 3 && parts[0] != "0" {
+                    guard decimalFormat != .unknown else { return nil }
+                    if decimalFormat == .decimalPoint ? separator == "," : separator == "." {
                         guard let parsed = grouped(number, separator: separator) else { return nil }
                         integer = parsed
                     } else { integer = String(parts[0]); fraction = String(parts[1]) }

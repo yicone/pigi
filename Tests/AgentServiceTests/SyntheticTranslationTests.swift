@@ -258,6 +258,52 @@ final class SyntheticTranslationTests: SyntheticPreferencesTestCase {
         }
     }
 
+
+    func testLeadingDecimalAmountsPreserveValuePresenceCurrencySignAndPeriod() async throws {
+        let pairs: [(String, String, Bool)] = [
+            ("Total $.50", "总计$.99", false),
+            ("Total $.50", "今天免费", false),
+            ("No charge today", "总计$.50", false),
+            ("Total $.50", "总计$0.50", true),
+            ("Total $0.50", "总计$.50", true),
+            ("Total $.50", "总计.50美元", true),
+            ("Total USD .50", "总计0.50美元", true),
+            ("Total €.50", "总计0.50欧元", true),
+            ("Total €,50", "总计0.50欧元", true),
+            ("Total $.500", "总计$0.500", true),
+            ("Der Preis beträgt €,500.", "价格0.500欧元", true),
+            ("Total -$.50", "总计-0.50美元", true),
+            ("Total $-.50", "总计-0.50美元", true),
+            ("Total -$.50", "总计$0.50", false),
+            ("Total +$.50", "总计+$0.50", true),
+            ("Total $.50", "总计¥.50", false),
+            ("Plan $.50/year", "每年0.50美元", true),
+            ("Plan $.50/year", "每月0.50美元", false)
+        ]
+        for (index, pair) in pairs.enumerated() {
+            XCTAssertEqual(ListTranslationQuantities.matches(source: pair.0, translation: pair.1), pair.2, pair.0)
+            XCTAssertTrue(TranslationLanguage.shouldTranslate(pair.0), pair.0)
+            let item = row("leading-decimal-\(index)", pair.0, "Please reply")
+            let cache = SQLiteTranslationCache(path: ":memory:")
+            let log = V6Log()
+            var confirmations = 0
+            let outcome = await ListBatchTranslator(log: log).run(rows: [item], policy: policy, configuration: config,
+                cache: cache, translator: SyntheticTranslator(replacements: [pair.0: pair.1]),
+                confirm: { sending, skipped in
+                    confirmations += 1
+                    XCTAssertEqual(sending, 1); XCTAssertEqual(skipped, 0)
+                    XCTAssertTrue(log.lines.isEmpty)
+                    return true
+                })
+            XCTAssertEqual(confirmations, 1)
+            XCTAssertEqual(outcome.requestCount, 1)
+            XCTAssertEqual(outcome.translations[item.id]?.subject, pair.2 ? pair.1 : nil, pair.0)
+            let hit = try await cache.get(ListTranslationCache.key(row: item, configuration: config))
+            XCTAssertEqual(hit?.subject, pair.2 ? pair.1 : nil, pair.0)
+            XCTAssertEqual(log.lines, pair.2 ? [] : ["list_translation stage=validate reason=quantity_mismatch attempt=1"], pair.0)
+        }
+    }
+
     func testMixedScriptPositiveAndNegativeMatrix() {
         for text in ["Proton Unlimited 限时优惠 5 折", "iPhone 限时优惠 5 折", "Apple Watch 限时优惠 5 折", "这是一封中文邮件，请查看附件并回复，谢谢。", "這是一封中文郵件，請查看附件並回覆，謝謝。"] {
             XCTAssertFalse(TranslationLanguage.shouldTranslate(text), text)

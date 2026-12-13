@@ -123,8 +123,8 @@ public struct ListBatchOutcome: Sendable, Equatable {
 /// List previews use their own cache mail id so a write cannot delete the whole-mail translation.
 public enum ListTranslationCache {
     public static let mailIDPrefix = "list-preview:"
-    /// List-only contract: row isolation / exact quantities / mixed-script language policy.
-    public static let strategyVersion = "row-v2:quantities-v9:language-v2"
+    /// List-only contract: row isolation / high-risk quantities / mixed-script language policy.
+    public static let strategyVersion = "row-v2:quantities-v10:language-v2"
 
     public static func cacheMailID(_ mailID: String) -> String { mailIDPrefix + mailID }
 
@@ -171,10 +171,9 @@ public enum ListTranslationDisplay {
 }
 
 /// Closed diagnostic vocabulary: no caller-provided text or error descriptions enter logs.
-enum ListTranslationStage: String { case cacheRead = "cache_read", preflight, transport, decode, validate, cacheWrite = "cache_write" }
+enum ListTranslationStage: String { case cacheRead = "cache_read", transport, decode, validate, cacheWrite = "cache_write" }
 enum ListTranslationReason: String {
     case cacheReadFailed = "cache_read_failed"
-    case sourceQuantityUncertain = "source_quantity_uncertain"
     case translatorNotConfigured = "translator_not_configured"
     case rateLimitedAborted = "rate_limited_aborted"
     case transportRetriesExhausted = "transport_retries_exhausted"
@@ -256,14 +255,6 @@ public struct ListBatchTranslator {
                         // Synchronous MainActor delivery: do not wait for confirmation or network work.
                         onCacheHit?(row, value)
                     } else {
-                        // Pure source validation precedes both confirmation and ticket allocation.
-                        guard ListTranslationQuantities.matches(source: row.subject, translation: row.subject),
-                              ListTranslationQuantities.matches(source: row.snippet, translation: row.snippet) else {
-                            summary.preflightRejected += 1
-                            record(.preflight, .sourceQuantityUncertain)
-                            failure = .misaligned
-                            continue
-                        }
                         // All tickets precede ALL requests. A clear/purge must also invalidate queued rows.
                         let ticket = try await cache.begin(key)
                         pending.append(PendingRow(row: row, rowToken: UUID(), key: key, ticket: ticket,
@@ -342,7 +333,7 @@ public struct ListBatchTranslator {
         var cached = 0
         var languageSkipped = 0
         var permissionSkipped = 0
-        var preflightRejected = 0
+        let preflightRejected = 0 // Retained for the closed eight-field log contract.
         var cacheFailed = 0
         var pending = 0
         var line: String {

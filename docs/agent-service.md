@@ -1,8 +1,41 @@
-# Local agent service (protocol v1)
+# Agent service (protocol v1/v2)
 
 ACM-749 provides the App-owned read endpoint used by the ACM-750 stdio MCP
 adapter and ACM-752 verification-code tool. No sending, drafting, account management,
 remote sync trigger, attachment download, or mutation is exposed by this protocol.
+
+## Token-authenticated adapter access
+
+`pigi_mcp.py --token-file /absolute/private/pigi-token` uses Unix protocol v2,
+including `token` in the request. Without a Token it retains legacy v1.
+`--endpoint https://mini.example-tailnet.ts.net` selects `POST /v1/rpc` with
+Bearer authentication; its v2 JSON body contains only version/id/method/params.
+Missing remote credentials exit 2 before a request. Token file selection has
+priority over `PIGI_TOKEN`; invalid files never fall back. There is no plaintext
+Token CLI option. Credential and endpoint errors print only fixed diagnostics.
+Audit still stores only tool/outcome/timing, never Tokens, URLs or request bodies.
+
+Token files must be same-user regular files, not symlinks, have exactly one hard
+link and no group/world permissions (`chmod 600`). Content must have the issued
+`pigi_v1_` shape after stripping surrounding CR/LF. TLS trust and hostname checks
+are mandatory; no redirects or environment proxies are followed. Non-loopback
+HTTP, URL credentials, queries and fragments are rejected. Remote calls use one
+seven-second budget starting before worker startup, including DNS/TCP/TLS and all
+request/response I/O. A private disposable Python worker makes blocking resolution
+forcibly cancellable: on expiry the caller kills and reaps it before returning
+`timeout`, with only OS scheduling/cleanup latency beyond the budget. No resolver
+thread or late request survives cancellation. Worker input (including credentials)
+uses stdin, never process arguments. Unix calls retain their existing seven-second
+socket deadline. Both transports enforce request/response caps, ID/version/trust
+validation and tool restrictions. Server authentication, account grants and revocation remain
+engine decisions; client validation does not grant access.
+
+See [Token setup and minimal Tailscale Serve commands](pigi-oneshot.md#token-file-and-https-acm-1175)
+for storing a Settings-issued Token, configuring either oneshot profile, and
+`tailscale serve --bg --https=443 http://127.0.0.1:PORT` (replace PORT with Pigi's
+loopback port). [Tailscale's reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
+describes HTTPS and background Serve configuration. No App update, real mailbox
+request, service configuration or deployment is performed by the adapter tests.
 
 ## Architecture and lifecycle
 
@@ -18,9 +51,9 @@ that actor queries its existing Store connection. External clients must never op
 engine/path constructor supports isolated synthetic tests, not another production
 engine. Reads do not mark messages read or increment the change sequence.
 
-The alternative of a separate SQLite-reading daemon would bypass the single-engine
-boundary; a TCP service would introduce an unnecessary network authentication surface.
-Unix stream sockets keep the thin adapter local and independent of MCP framing.
+Both the Unix socket and the optional loopback HTTP service dispatch through
+the same engine. External HTTPS termination is configured separately with
+Tailscale Serve; the adapter never reads the mail database directly.
 
 The parent directory must be a real directory owned by the effective user; it is
 set to 0700. The socket is 0600 before listening. A persistent `agent.sock.lock`
@@ -35,7 +68,8 @@ handled on the next start. Start/stop calls are serialized.
 
 Each accepted connection must pass macOS `getpeereid`: peer effective UID must equal
 the App effective UID. Filesystem permissions are the first boundary; peer UID is
-the second. There is no bearer token, password or credential exchange. Any process
+the second. Legacy v1 has no credential exchange. Token-bearing Unix requests use v2;
+HTTP requires v2 with Bearer authentication (see below). Any process
 running as the same user can call the socket; the engine additionally applies the
 account grants below. These grants constrain the service, not direct database/file
 access by compromised same-user code or root, and do not provide per-process consent.
@@ -75,7 +109,7 @@ reads/writes. JSON strings encode embedded newlines using normal JSON escaping.
 The request must contain integer `version`, string `id` (1–128 UTF-8 bytes), string
 `method`, and optional `params` object. Unknown JSON keys are ignored for additive
 compatibility. Unsupported versions get `unsupported_version`, never silent downgrade.
-Responses always advertise the server's version (1).
+Responses use version 1 for legacy requests and version 2 for v2 requests.
 
 The request frame limit is 65,536 bytes excluding LF; response limit is 2,097,152
 bytes excluding LF. A response exceeding the limit is replaced by `too_large` (no
@@ -308,8 +342,9 @@ mail filters; get rejects since/status. Bounds and literal-search rules above ap
 `--socket` overrides the default socket for isolated fixtures. The adapter checks
 socket/parent ownership and 0600/0700 permissions and peer UID, uses a seven-second
 total socket deadline, validates response version/ID/trust, and enforces the same
-frame limits as the App. It never opens mail.db or the Keychain and has no TCP,
-send, mutation, attachment, HTML rendering or remote fetch path. Stdout contains
+frame limits as the App. Alternatively `--endpoint` selects authenticated HTTPS
+(or literal loopback HTTP for tests). It never opens mail.db or the Keychain and
+has no send, mutation, attachment, HTML rendering or mail-resource fetch path. Stdout contains
 only JSON-RPC; failures never echo mail or request values. Every successful tool
 result includes `contentTrust: "untrusted"` and an explicit Chinese/English trust
 notice. This is data labeling, not a guarantee against downstream prompt injection.
@@ -346,7 +381,7 @@ are excluded. Results sort newest first, then account and messageID, with
 The result's `codes` array contains only `code`, optional `fromName`/`fromEmail`,
 `date`, `account`, and `messageID`. The engine reads the existing `messages.code`
 field on its actor; it never fetches a body for this method. The MCP adapter uses
-only agent.sock, never mail.db or Keychain, and requires the `codes` capability.
+the configured RPC transport, never mail.db or Keychain, and requires the `codes` capability.
 Every tool call uses the existing `tool_calls` intent/completion audit, including
 invalid arguments and socket errors. Audit failure prevents data delivery.
 Codes, senders and request arguments are not recorded in audit rows.

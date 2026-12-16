@@ -13,7 +13,7 @@ commands live in pigi_oneshot_full.py.
 import os
 import sys
 
-# Pinned literals only; behavior never comes from the caller's environment.
+# Pinned account/profile paths; optional PIGI_TOKEN is handled by the transport.
 PINNED_HOME = "/Users/tr"
 PINNED_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # The launcher sets this exact flag value after scrubbing the environment.
@@ -59,7 +59,7 @@ try:
 
     from audit import DEFAULT_AUDIT
     from pigi_mcp import PROTOCOL_VERSION, TRUST_NOTICE
-    from transport import DEFAULT_SOCKET
+    from transport import ConfigurationError, SocketClient, DEFAULT_SOCKET
 except ImportError:
     sys.stdout.write(CONFIG_ERROR_JSON)
     sys.exit(6)
@@ -126,7 +126,8 @@ def load_config(home):
     try:
         data = read_config_file(Path(home).joinpath(*CONFIG_PARTS))
         doc = json.loads(data)
-        if not isinstance(doc, dict) or set(doc) != {"account", "senders"}:
+        if (not isinstance(doc, dict) or not {"account", "senders"} <= set(doc)
+                or set(doc) - {"account", "senders", "token_file", "endpoint"}):
             raise ConfigError
         account, senders = doc["account"], doc["senders"]
         if not valid_account(account):
@@ -135,10 +136,17 @@ def load_config(home):
                 or any(not isinstance(item, str) or not item.strip()
                        or len(item.encode("utf-8")) > 1024 for item in senders)):
             raise ConfigError
-        return {"account": account,
+        return {**transport_config(doc), "account": account,
                 "senders": frozenset(item.strip().lower() for item in senders)}
     except (OSError, ValueError):
         raise ConfigError from None
+
+
+def transport_config(doc):
+    result = {key: doc[key] for key in ("token_file", "endpoint") if key in doc}
+    if any(not isinstance(value, str) or not value for value in result.values()):
+        raise ConfigurationError
+    return result
 
 
 class Context:
@@ -146,7 +154,8 @@ class Context:
 
     def __init__(self, account, senders, socket_path=DEFAULT_SOCKET,
                  audit_db=DEFAULT_AUDIT, python=None, home=None, now_ms=None,
-                 profile=None):
+                 profile=None, token_file=None, endpoint=None):
+        self.token_file, self.endpoint = token_file, endpoint
         self.account = account
         self.senders = frozenset(senders)
         self.socket_path = socket_path
@@ -174,6 +183,9 @@ def mcp_session(ctx, calls, enable_codes=False):
                "--account", ctx.account,
                "--socket", str(ctx.socket_path),
                "--audit-db", str(ctx.audit_db)]
+    for option, value in (("--token-file", ctx.token_file), ("--endpoint", ctx.endpoint)):
+        if value is not None:
+            command.extend([option, value])
     if enable_codes:
         command.append("--enable-codes")
     frames = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -186,7 +198,8 @@ def mcp_session(ctx, calls, enable_codes=False):
     payload = b"".join(json.dumps(frame, ensure_ascii=True, allow_nan=False).encode("utf-8") + b"\n"
                        for frame in frames)
     try:
-        child = subprocess.Popen(command, env={"HOME": ctx.home, "PATH": PINNED_PATH},
+        child = subprocess.Popen(command, env={"HOME": ctx.home, "PATH": PINNED_PATH,
+                                      **({"PIGI_TOKEN": os.environ["PIGI_TOKEN"]} if "PIGI_TOKEN" in os.environ else {})},
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
     except OSError:
@@ -554,6 +567,12 @@ def run_main(argv):
             sys.modules["pigi_oneshot"] = sys.modules[__name__]
         # Reject arguments before any config read or socket use.
         profile, rest = select_profile(argv)
+        options = {}
+        while rest and rest[0] in {"--token-file", "--endpoint"}:
+            if len(rest) < 2 or rest[1].startswith("--"):
+                return EXIT_USAGE, USAGE_ERROR_JSON.encode("ascii")
+            options[rest[0][2:].replace("-", "_")] = rest[1]
+            rest = rest[2:]
         try:
             if profile == PROFILE_FULL:
                 import pigi_oneshot_full as full_profile
@@ -567,14 +586,20 @@ def run_main(argv):
         audit_db = Path(home) / "Library/Application Support/pigi-mcp/audit.sqlite3"
         if profile == PROFILE_FULL:
             config = full_profile.load_config(home)
-            ctx = Context(config["account"], (), home=home, socket_path=socket_path,
+            config.update(options)
+            SocketClient(socket_path, **transport_config(config))
+            ctx = Context(config["account"], (), **transport_config(config), home=home, socket_path=socket_path,
                           audit_db=audit_db, profile=PROFILE_FULL)
             return full_profile.run_command(args, ctx)
         config = load_config(home)
-        ctx = Context(config["account"], config["senders"], home=home,
+        config.update(options)
+        SocketClient(socket_path, **transport_config(config))
+        ctx = Context(config["account"], config["senders"], **transport_config(config), home=home,
                       socket_path=socket_path, audit_db=audit_db,
                       profile=PROFILE_BILLING)
         return run_command(args, ctx)
+    except ConfigurationError:
+        return EXIT_USAGE, USAGE_ERROR_JSON.encode("ascii")
     except ConfigError:
         return EXIT_CONFIG, CONFIG_ERROR_JSON.encode("ascii")
     except SystemExit:

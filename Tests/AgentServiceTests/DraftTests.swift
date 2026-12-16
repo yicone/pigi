@@ -1123,7 +1123,7 @@ final class DraftTests: IsolatedPreferencesTestCase {
         let markers = try sqlite("SELECT draft_id||'/'||message_id FROM agent_drafts ORDER BY message_id")
         XCTAssertEqual(markers.components(separatedBy: "\n").filter { !$0.isEmpty }, ["D/M1", "D/M2"])
         let version = try sqlite("PRAGMA user_version").trimmingCharacters(in: .whitespacesAndNewlines)
-        XCTAssertEqual(version, "1")
+        XCTAssertEqual(version, "2")
         let states = try sqlite("SELECT draft_id||':'||pending||':'||gone FROM agent_draft_state")
         XCTAssertEqual(states.trimmingCharacters(in: .whitespacesAndNewlines), "D:0:0")
         // A second Pigi process opens the same file through the shared prepare

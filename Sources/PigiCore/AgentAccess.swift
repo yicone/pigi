@@ -45,6 +45,10 @@ public struct AgentAction: Identifiable, Sendable {
     public let target: String?
     public let argsHash: String
     public let result: String
+    public let callerID: String?
+    public let tokenKid: String?
+    public let transport: String
+    public let reasonCode: String?
 }
 
 extension LocalEngine {
@@ -84,11 +88,13 @@ extension LocalEngine {
     /// Human-facing bounded audit view; never exposed as an agent tool.
     public func agentActions(limit: Int = 100, offset: Int = 0) throws -> [AgentAction] {
         guard (1...200).contains(limit), (0...1_000_000).contains(offset) else { throw AgentProtocol.Failure.make("invalid_request") }
-        return try db().query("SELECT rowid,ts,tool,account,target,args_hash,result FROM agent_actions ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        return try db().query("SELECT rowid,* FROM agent_actions ORDER BY rowid DESC LIMIT ? OFFSET ?",
                               [.int(limit), .int(offset)]).map {
             .init(id: Int64($0["rowid"]?.int ?? 0), ts: $0["ts"]?.int ?? 0, tool: $0["tool"]?.text ?? "invalid",
                   account: $0["account"]?.text, target: $0["target"]?.text,
-                  argsHash: $0["args_hash"]?.text ?? "", result: $0["result"]?.text ?? "internal_error")
+                  argsHash: $0["args_hash"]?.text ?? "", result: $0["result"]?.text ?? "internal_error",
+                  callerID: $0["caller_id"]?.text, tokenKid: $0["token_kid"]?.text,
+                  transport: $0["transport"]?.text ?? "unix", reasonCode: $0["reason_code"]?.text)
         }
     }
 
@@ -103,7 +109,7 @@ extension LocalEngine {
         return key
     }
 
-    func beginAgentAction(_ request: AgentProtocol.Request) throws -> Int64 {
+    func beginAgentAction(_ request: AgentProtocol.Request, identity: AgentIdentity = .init(), transport: AgentTransport = .unix) throws -> Int64 {
         let key = try auditKey()
         func digest(_ domain: String, _ value: Data) -> String {
             let mac = HMAC<SHA256>.authenticationCode(for: Data((domain + "\u{0}").utf8) + value, using: key)
@@ -113,22 +119,25 @@ extension LocalEngine {
         encoder.outputFormatting = [.sortedKeys]
         let args = try encoder.encode(request.params)
         let tool = ["accounts", "list", "search", "get", "codes"].contains(request.method) ? request.method : "invalid"
-        return try db().run("INSERT INTO agent_actions(ts,tool,account,target,args_hash,result) VALUES(?,?,?,?,?,'started')",
+        return try db().run("INSERT INTO agent_actions(ts,tool,account,target,args_hash,result,caller_id,token_kid,transport) VALUES(?,?,?,?,?,'started',?,?,?)",
                             [.int(Int(Date().timeIntervalSince1970 * 1000)), .text(tool),
                              .opt(request.params?.account.map { digest("account", Data($0.utf8)) }),
                              .opt(request.params?.messageID.map { digest("target", Data($0.utf8)) }),
-                             .text(digest("args", args))])
+                             .text(digest("args", args)), .opt(identity.callerID), .opt(identity.kid), .text(transport.rawValue)])
     }
 
-    func finishAgentAction(_ row: Int64, result: String) throws {
+    func finishAgentAction(_ row: Int64, result: String, reason: String? = nil) throws {
         // Only callers with fixed protocol outcome codes reach here.
-        try db().run("UPDATE agent_actions SET result=? WHERE rowid=?", [.text(result), .int(Int(row))])
+        let reasons = ["ok", "unauthorized", "permission_denied", "legacy_v1_disabled", "rate_limited", "audit_unavailable"]
+        let fixed = reason ?? (result == "allowed" ? "ok" : result)
+        try db().run("UPDATE agent_actions SET result=?,reason_code=? WHERE rowid=?",
+                     [.text(result), reasons.contains(fixed) ? .text(fixed) : .null, .int(Int(row))])
     }
 
     /// Retains malformed/oversized frame and peer-auth failures without retaining input bytes.
-    func auditAgentTransportFailure(_ code: String) throws {
-        let allowed = ["invalid_request", "too_large", "unauthorized", "timeout", "internal_error"]
-        let row = try beginAgentAction(.init(id: "", method: "invalid"))
+    func auditAgentTransportFailure(_ code: String, transport: AgentTransport = .unix) throws {
+        let allowed = ["invalid_request", "too_large", "unauthorized", "timeout", "internal_error", "rate_limited"]
+        let row = try beginAgentAction(.init(id: "", method: "invalid"), transport: transport)
         try finishAgentAction(row, result: allowed.contains(code) ? code : "internal_error")
     }
 }

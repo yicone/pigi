@@ -2,7 +2,8 @@ import Foundation
 
 /// Wire types shared with thin clients. All mail fields are untrusted data.
 public enum AgentProtocol {
-    public static let version = 1
+    public static let version = 1 // Legacy client default during the compatibility window.
+    public static let tokenVersion = 2
     public static let maxRequestBytes = 65_536
     public static let maxResponseBytes = 2_097_152
 
@@ -11,9 +12,30 @@ public enum AgentProtocol {
         public let id: String
         public let method: String
         public let params: Params?
+        public let token: String?
+        public let tokenPresent: Bool
+        enum CodingKeys: String, CodingKey { case version, id, method, params, token }
 
-        public init(version: Int = AgentProtocol.version, id: String, method: String, params: Params? = nil) {
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            version = try c.decode(Int.self, forKey: .version)
+            id = try c.decode(String.self, forKey: .id)
+            method = try c.decode(String.self, forKey: .method)
+            params = try c.decodeIfPresent(Params.self, forKey: .params)
+            tokenPresent = c.contains(.token)
+            token = try? c.decode(String.self, forKey: .token)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(version, forKey: .version); try c.encode(id, forKey: .id)
+            try c.encode(method, forKey: .method); try c.encodeIfPresent(params, forKey: .params)
+            if tokenPresent { try c.encode(token, forKey: .token) }
+        }
+
+        public init(version: Int = AgentProtocol.version, id: String, method: String, params: Params? = nil, token: String? = nil) {
             self.version = version; self.id = id; self.method = method; self.params = params
+            self.token = token; self.tokenPresent = token != nil
         }
     }
 
@@ -64,7 +86,7 @@ public enum AgentProtocol {
     public struct Result: Codable, Sendable {
         public var codes: [VerificationCode]? = nil
         public var accounts: [Account]? = nil
-        public var capabilities: [String] = ["accounts", "filters", "codes", "scoped_accounts"]
+        public var capabilities: [String] = ["accounts", "filters", "codes", "scoped_accounts", "token_auth"]
         public let items: [Message]?
         public let nextOffset: Int?
         public let message: Message?
@@ -80,7 +102,7 @@ public enum AgentProtocol {
                             "method_not_found": "Only accounts, list, search, get and codes are supported", "not_found": "Message not found",
                             "internal_error": "Local mail store unavailable", "too_large": "Frame exceeds size limit",
                             "permission_denied": "Account capability is not granted", "audit_unavailable": "Action audit unavailable",
-                            "unauthorized": "Peer user is not authorized", "timeout": "Connection deadline exceeded"]
+                            "unauthorized": "Authentication required", "rate_limited": "Too many authentication failures", "timeout": "Connection deadline exceeded"]
             return Self(code: code, message: messages[code] ?? "Request failed")
         }
     }
@@ -102,35 +124,60 @@ public enum AgentProtocol {
 
 extension LocalEngine {
     /// Sole agent dispatch entry: audit intent before access and fail closed on ledger errors.
-    func agentRead(_ request: AgentProtocol.Request) throws -> AgentProtocol.Result {
+    func agentRead(_ request: AgentProtocol.Request, transport: AgentTransport = .unix,
+                   requireTokenForLocalSocket: Bool = false) throws -> AgentProtocol.Result {
+        let needsToken = transport != .unix || request.version == 2 || request.tokenPresent
+        var identity = AgentIdentity(callerID: needsToken ? nil : "local-uid-legacy")
         let row: Int64
-        do { row = try beginAgentAction(request) }
-        catch { throw AgentProtocol.Failure.make("audit_unavailable") }
         do {
-            let result = try agentReadAuthorized(request)
-            let response = AgentProtocol.Response(version: 1, id: request.id, result: result, error: nil)
+            if needsToken { identity = try agentIdentity(token: request.token) }
+            row = try beginAgentAction(request, identity: identity, transport: transport)
+        } catch { throw AgentProtocol.Failure.make("audit_unavailable") }
+        var reason: String?
+        do {
+            if needsToken && !identity.authenticated { throw AgentProtocol.Failure.make("unauthorized") }
+            if !needsToken && requireTokenForLocalSocket {
+                reason = "legacy_v1_disabled"
+                throw AgentProtocol.Failure.make("unauthorized")
+            }
+            let result = try agentReadAuthorized(request, callerID: needsToken ? identity.callerID : nil)
+            let response = AgentProtocol.Response(version: request.version, id: request.id, result: result, error: nil)
             guard try JSONEncoder().encode(response).count <= AgentProtocol.maxResponseBytes else {
                 throw AgentProtocol.Failure.make("too_large")
             }
-            try finishAgentAction(row, result: "allowed")
+            try finishAgentAction(row, result: "allowed", reason: "ok")
             return result
         } catch {
             let failure = (error as? AgentProtocol.Failure) ?? .make("internal_error")
-            do { try finishAgentAction(row, result: failure.code) }
+            do { try finishAgentAction(row, result: failure.code, reason: reason) }
             catch { throw AgentProtocol.Failure.make("audit_unavailable") }
             throw failure
         }
     }
 
     /// Runs entirely on the same actor and SQLite connection used by UI and sync.
-    private func agentReadAuthorized(_ request: AgentProtocol.Request) throws -> AgentProtocol.Result {
+    private func agentReadAuthorized(_ request: AgentProtocol.Request, callerID: String?) throws -> AgentProtocol.Result {
         typealias Failure = AgentProtocol.Failure
-        guard request.version == AgentProtocol.version else { throw Failure.make("unsupported_version") }
+        guard [1, 2].contains(request.version) else { throw Failure.make("unsupported_version") }
         guard !request.id.isEmpty, request.id.utf8.count <= 128 else { throw Failure.make("invalid_request") }
         guard ["accounts", "list", "search", "get", "codes"].contains(request.method) else { throw Failure.make("method_not_found") }
         let p = request.params
+        let grantColumn = request.method == "codes" ? "can_codes=1" : request.method == "accounts" ? "(can_read=1 OR can_codes=1)" : "can_read=1"
+        let scopeValues: [SQLValue] = callerID.map { [.text($0)] } ?? []
+        let accountScope = callerID == nil ? "1=1" : "email IN (SELECT account FROM agent_caller_grants WHERE caller_id=? AND \(grantColumn))"
+        let messageScope = callerID == nil ? "1=1" : "m.account IN (SELECT account FROM agent_caller_grants WHERE caller_id=? AND \(grantColumn))"
+        if let callerID, request.method != "accounts" {
+            guard try !db().query("SELECT 1 FROM agent_caller_grants g JOIN accounts a ON a.email=g.account WHERE caller_id=? AND " + grantColumn + " LIMIT 1",
+                                  [.text(callerID)]).isEmpty else { throw Failure.make("permission_denied") }
+        }
         // Check explicit scopes before looking up any message or querying FTS.
-        if let account = p?.account { try requireAgentCapability(.read, account: account) }
+        if let account = p?.account {
+            try requireAgentCapability(.read, account: account)
+            if let callerID {
+                guard try !db().query("SELECT 1 FROM agent_caller_grants WHERE caller_id=? AND account=? AND " + grantColumn,
+                                      [.text(callerID), .text(account)]).isEmpty else { throw Failure.make("permission_denied") }
+            }
+        }
         let limit = p?.limit ?? 50, offset = p?.offset ?? 0
         guard (1...100).contains(limit), (0...1_000_000).contains(offset),
               (p?.account?.utf8.count ?? 0) <= 1024,
@@ -142,8 +189,8 @@ extension LocalEngine {
         }
         if request.method == "accounts" {
             guard p?.messageID == nil, p?.query == nil, p?.since == nil, p?.status == nil else { throw Failure.make("invalid_request") }
-            var conditions = [Self.agentReadableAccountSQL]
-            var values: [SQLValue] = []
+            var conditions = [Self.agentReadableAccountSQL, accountScope]
+            var values: [SQLValue] = scopeValues
             if let account = p?.account { conditions.append("email=?"); values.append(.text(account)) }
             values += [.int(limit + 1), .int(offset)]
             let rows = try db().query("SELECT email,kind FROM accounts WHERE " + conditions.joined(separator: " AND ") + " ORDER BY email LIMIT ? OFFSET ?", values)
@@ -156,9 +203,9 @@ extension LocalEngine {
             guard p?.messageID == nil, p?.query == nil else { throw Failure.make("invalid_request") }
             let now = Int(Date().timeIntervalSince1970 * 1000)
             let since = p?.since ?? max(0, now - 600_000)
-            var conditions = [Self.agentReadableMessageSQL, "m.status!='deleted'", "m.code IS NOT NULL", "length(trim(m.code))>0",
+            var conditions = [messageScope, Self.agentReadableMessageSQL, "m.status!='deleted'", "m.code IS NOT NULL", "length(trim(m.code))>0",
                               "m.date>=?", "m.date<=?"]
-            var values: [SQLValue] = [.int(since), .int(now)]
+            var values: [SQLValue] = scopeValues + [.int(since), .int(now)]
             if let account = p?.account { conditions.append("m.account=?"); values.append(.text(account)) }
             if let status = p?.status { conditions.append("m.status=?"); values.append(.text(status)) }
             let rows = try db().query(
@@ -193,8 +240,8 @@ extension LocalEngine {
         }
         guard p?.messageID == nil else { throw Failure.make("invalid_request") }
         var sql = "SELECT \(columns) FROM messages m"
-        var conditions = [Self.agentReadableMessageSQL, "m.status!='deleted'"]
-        var values: [SQLValue] = []
+        var conditions = [messageScope, Self.agentReadableMessageSQL, "m.status!='deleted'"]
+        var values: [SQLValue] = scopeValues
         if request.method == "search" {
             guard let query = p?.query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty,
                   query.utf8.count <= 4096 else { throw Failure.make("invalid_request") }

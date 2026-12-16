@@ -44,7 +44,8 @@ public actor LocalEngine {
         "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER)",
         "CREATE TABLE IF NOT EXISTS agent_permissions(account TEXT PRIMARY KEY, read INTEGER NOT NULL, draft INTEGER NOT NULL, organize INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS agent_audit_key(id INTEGER PRIMARY KEY CHECK(id=1), key BLOB NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS agent_actions(ts INTEGER NOT NULL, tool TEXT NOT NULL, account TEXT, target TEXT, args_hash TEXT NOT NULL, result TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS agent_actions(ts INTEGER NOT NULL, tool TEXT NOT NULL, account TEXT, target TEXT, args_hash TEXT NOT NULL, result TEXT NOT NULL, caller_id TEXT, token_kid TEXT, transport TEXT NOT NULL DEFAULT 'unix', reason_code TEXT)",
+        agentCallersTable, agentTokensTable, agentCallerGrantsTable,
         "INSERT OR IGNORE INTO meta VALUES('seq', 0)",
         """
         CREATE TABLE IF NOT EXISTS accounts(
@@ -93,7 +94,7 @@ public actor LocalEngine {
     }
 
     /// Highest `PRAGMA user_version` this build understands.
-    static let databaseVersion = 1
+    static let databaseVersion = 2
 
     /// `agent_drafts` DDL lives here exactly once so `schema` and the v1
     /// migration cannot drift. Provenance is keyed by message id because a
@@ -157,6 +158,10 @@ public actor LocalEngine {
             for statement in Self.schema { try store.run(statement) }
             if !(try store.query("PRAGMA table_info(messages)")).contains(where: { $0["name"]?.text == "signature_status" }) {
                 try store.run("ALTER TABLE messages ADD COLUMN signature_status TEXT")
+            }
+            let auditColumns = Set(try store.query("PRAGMA table_info(agent_actions)").compactMap { $0["name"]?.text })
+            for (name, type) in [("caller_id", "TEXT"), ("token_kid", "TEXT"), ("transport", "TEXT NOT NULL DEFAULT 'unix'"), ("reason_code", "TEXT")] where !auditColumns.contains(name) {
+                try store.run("ALTER TABLE agent_actions ADD COLUMN \(name) \(type)")
             }
             try Self.migrate(store)
             if current < Self.databaseVersion {

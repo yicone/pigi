@@ -159,7 +159,7 @@ final class AgentServiceTests: XCTestCase {
 
         for (bytes, code) in [
             (try Self.request("send"), "method_not_found"),
-            (try Self.request("list", version: 2), "unsupported_version"),
+            (try Self.request("list", version: 2), "unauthorized"),
             (try Self.request("list", ["limit": 101]), "invalid_request"),
             (try Self.request("list", ["offset": -1]), "invalid_request"),
             (try Self.request("list", ["since": -1]), "invalid_request"),

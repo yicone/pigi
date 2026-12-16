@@ -130,25 +130,25 @@ final class DatabaseMigrationTests: XCTestCase {
     func testFreshDatabaseIsStampedAtCurrentVersion() throws {
         let store = try Store(path: path)
         try LocalEngine.prepareDatabase(store)
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
         XCTAssertTrue(newColumns.isSubset(of: try messageColumns(store)))
         XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_drafts'").count, 1)
         XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_drafts_draft'").count, 1)
         // Re-opening is a no-op, not a second migration.
         try LocalEngine.prepareDatabase(store)
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
     }
 
     func testOldDatabaseUpgradesPreservingAllDataThroughEnginePath() throws {
         let store = try makeOldDatabase()
         XCTAssertFalse(newColumns.contains(where: { (try? messageColumns(store))?.contains($0) == true }))
         try LocalEngine.prepareDatabase(store)
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
         XCTAssertTrue(newColumns.isSubset(of: try messageColumns(store)))
         try assertDataPreserved(store)
         // Idempotent: a second prepare on the same connection changes nothing.
         try LocalEngine.prepareDatabase(store)
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
         try assertDataPreserved(store)
     }
 
@@ -157,7 +157,7 @@ final class DatabaseMigrationTests: XCTestCase {
         let config = AccountConfiguration(path: path)
         XCTAssertEqual(try config.emails(kind: "gmail"), ["g@example.test"])
         XCTAssertEqual(try config.emails(kind: "imap"), ["i@example.test"])
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
         let columns = try messageColumns(store)
         XCTAssertTrue(newColumns.isSubset(of: columns))
         try assertDataPreserved(store)
@@ -167,7 +167,7 @@ final class DatabaseMigrationTests: XCTestCase {
         XCTAssertEqual(try config.gmailClientID(), "x.apps.googleusercontent.com")
         // A second open through the same path is a no-op.
         XCTAssertEqual(try AccountConfiguration(path: path).emails(kind: "gmail"), ["g@example.test"])
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
     }
 
     private func assertDataPreserved(_ store: Store, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -205,7 +205,7 @@ final class DatabaseMigrationTests: XCTestCase {
         XCTAssertEqual(try store.query("SELECT * FROM attachments").count, 1)
         // The next open retries the migration cleanly.
         try LocalEngine.prepareDatabase(store)
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
         try assertDataPreserved(store)
     }
 
@@ -279,7 +279,7 @@ final class DatabaseMigrationTests: XCTestCase {
         try store.run("INSERT INTO agent_drafts VALUES('g@example.test','d1','m1','t1',1)")
         try store.run("PRAGMA user_version=1")
         try LocalEngine.prepareDatabase(store)
-        XCTAssertEqual(try userVersion(store), 1)
+        XCTAssertEqual(try userVersion(store), 2)
         XCTAssertEqual(try store.query("SELECT name FROM sqlite_master WHERE name='agent_draft_state'").count, 1)
         // Marker rows are preserved verbatim.
         let rows = try store.query("SELECT * FROM agent_drafts")

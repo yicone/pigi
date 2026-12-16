@@ -8,6 +8,7 @@ public final class AgentSocketServer: @unchecked Sendable {
             .appendingPathComponent("Library/Application Support/pigi/agent.sock")
     }
 
+    private let requireTokenForLocalSocket: Bool
     private let engine: LocalEngine
     private let url: URL
     private let audit: @Sendable (AgentProtocol.AuditEvent) -> Void
@@ -20,7 +21,9 @@ public final class AgentSocketServer: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: 8)
 
     public init(engine: LocalEngine = .shared, url: URL = AgentSocketServer.defaultURL,
+                requireTokenForLocalSocket: Bool = false,
                 audit: @escaping @Sendable (AgentProtocol.AuditEvent) -> Void = { _ in }) {
+        self.requireTokenForLocalSocket = requireTokenForLocalSocket
         self.engine = engine; self.url = url; self.audit = audit
     }
 
@@ -144,6 +147,7 @@ public final class AgentSocketServer: @unchecked Sendable {
     private func serve(_ fd: Int32) {
         let started = DispatchTime.now().uptimeNanoseconds
         let deadline = started + 5_000_000_000
+        var responseVersion = 1
         var method = "invalid", outcome = "internal_error", id: String?
         defer {
             audit(.init(method: method, outcome: outcome,
@@ -161,6 +165,7 @@ public final class AgentSocketServer: @unchecked Sendable {
             let request: AgentProtocol.Request
             do { request = try JSONDecoder().decode(AgentProtocol.Request.self, from: data) }
             catch { throw AgentProtocol.Failure.make("invalid_request") }
+            responseVersion = request.version == 2 ? 2 : 1
             if request.id.utf8.count <= 128 { id = request.id }
             if ["accounts", "list", "search", "get", "codes"].contains(request.method) { method = request.method }
             // Block this bounded transport worker, never the engine actor or main thread.
@@ -168,7 +173,7 @@ public final class AgentSocketServer: @unchecked Sendable {
             let box = ReadCompletion()
             dispatched = true
             Task { [engine] in
-                do { box.value = .success(try await engine.agentRead(request)) }
+                do { box.value = .success(try await engine.agentRead(request, requireTokenForLocalSocket: requireTokenForLocalSocket)) }
                 catch let failure as AgentProtocol.Failure { box.value = .failure(failure) }
                 catch { box.value = .failure(.make("internal_error")) }
                 completion.signal()
@@ -177,7 +182,7 @@ public final class AgentSocketServer: @unchecked Sendable {
                 throw AgentProtocol.Failure.make("timeout")
             }
             let result = try box.value!.get()
-            response = .init(version: 1, id: id, result: result, error: nil)
+            response = .init(version: responseVersion, id: id, result: result, error: nil)
             outcome = "ok"
         } catch {
             var failure = (error as? AgentProtocol.Failure) ?? .make("internal_error")
@@ -195,12 +200,12 @@ public final class AgentSocketServer: @unchecked Sendable {
                 }
             }
             outcome = failure.code
-            response = .init(version: 1, id: id, result: nil, error: failure)
+            response = .init(version: responseVersion, id: id, result: nil, error: failure)
         }
         guard var encoded = try? JSONEncoder().encode(response) else { return }
         if encoded.count > AgentProtocol.maxResponseBytes {
             outcome = "too_large"
-            encoded = (try? JSONEncoder().encode(AgentProtocol.Response(version: 1, id: id, result: nil, error: .make("too_large")))) ?? Data()
+            encoded = (try? JSONEncoder().encode(AgentProtocol.Response(version: responseVersion, id: id, result: nil, error: .make("too_large")))) ?? Data()
         }
         encoded.append(10)
         // Give errors a short write window even when the read deadline expired.

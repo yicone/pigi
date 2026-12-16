@@ -47,12 +47,12 @@ def load_config(home):
     try:
         data = pigi_oneshot.read_config_file(config_path(home))
         doc = pigi_oneshot.json.loads(data)
-        if not isinstance(doc, dict) or set(doc) != {"account"}:
+        if not isinstance(doc, dict) or ("account" not in doc or set(doc) - {"account", "token_file", "endpoint"}):
             raise pigi_oneshot.ConfigError
         account = doc["account"]
         if not pigi_oneshot.valid_account(account):
             raise pigi_oneshot.ConfigError
-        return {"account": account}
+        return {**pigi_oneshot.transport_config(doc), "account": account}
     except (OSError, ValueError):
         raise pigi_oneshot.ConfigError from None
 

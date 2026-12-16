@@ -1328,10 +1328,11 @@ class OneshotTests(unittest.TestCase):
     def test_launcher_source_and_mode(self):
         self.assertTrue(os.access(LAUNCHER, os.X_OK))
         listing = subprocess.run(
-            ["git", "ls-files", "-s", "tools/pigi-mcp/pigi_oneshot.sh"],
+            ["git", "ls-files", "-s", "--", "tools/pigi-mcp/"],
             capture_output=True, text=True, cwd=REPO_ROOT).stdout
         if listing.strip():  # indexed in this checkout
-            self.assertTrue(listing.startswith("100755"), listing)
+            entry = next(line for line in listing.splitlines() if line.endswith("/pigi_oneshot.sh"))
+            self.assertTrue(entry.startswith("100755"), entry)
         source = LAUNCHER.read_text()
         self.assertNotIn("eval", source)
         self.assertNotIn("SSH_ORIGINAL_COMMAND", source)

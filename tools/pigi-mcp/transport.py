@@ -1,4 +1,8 @@
-"""Bounded protocol-v1 client. Never opens the mail database or Keychain."""
+"""Bounded v1/v2 Unix and authenticated HTTPS client. Never opens the mail database or Keychain."""
+import http.client
+import ssl
+import re
+from urllib.parse import urlsplit
 import json
 import os
 from pathlib import Path
@@ -6,13 +10,14 @@ import socket
 import stat
 import sys
 import time
+import threading
 import uuid
 
 DEFAULT_SOCKET = Path.home() / "Library/Application Support/pigi/agent.sock"
 MAX_REQUEST = 65_536
 MAX_RESPONSE = 2_097_152
 ERRORS = {"invalid_request", "unsupported_version", "method_not_found", "not_found",
-          "unauthorized", "permission_denied", "audit_unavailable", "too_large", "timeout", "internal_error"}
+          "unauthorized", "rate_limited", "permission_denied", "audit_unavailable", "too_large", "timeout", "internal_error"}
 
 
 class ToolError(Exception):
@@ -28,71 +33,125 @@ def decode(data):
     return json.loads(data, parse_constant=reject)
 
 
+class ConfigurationError(Exception):
+    """Fixed diagnostic only; never carry paths, URLs or credential values."""
+
+
+def load_token(token_file=None):
+    try:
+        if token_file is not None:
+            fd = os.open(Path(token_file).expanduser(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                    raise ConfigurationError
+                raw = os.read(fd, 4097)
+                if len(raw) > 4096:
+                    raise ConfigurationError
+                token = raw.decode("ascii").strip("\r\n")
+            finally:
+                os.close(fd)
+        else:
+            token = os.environ.get("PIGI_TOKEN")
+        if token is not None and (not isinstance(token, str) or not re.fullmatch(
+                r"pigi_v1_[A-Za-z0-9_-]{11}\.[A-Za-z0-9_-]{43}", token)):
+            raise ConfigurationError
+        return token
+    except (OSError, ValueError, UnicodeError, TypeError):
+        raise ConfigurationError from None
+
+
+def validate_endpoint(endpoint):
+    try:
+        url = urlsplit(endpoint)
+        if (url.scheme not in {"https", "http"} or not url.hostname
+                or url.username is not None or url.password is not None
+                or url.path not in {"", "/", "/v1/rpc"} or url.query or url.fragment
+                or any(ord(c) <= 32 or ord(c) >= 127 for c in endpoint)
+                or (url.scheme == "http" and url.hostname not in {"127.0.0.1", "::1"})):
+            raise ConfigurationError
+        _ = url.port
+        return url
+    except (ValueError, TypeError, AttributeError):
+        raise ConfigurationError from None
+
+
 class SocketClient:
-    def __init__(self, path=DEFAULT_SOCKET, timeout=7):
+    def __init__(self, path=DEFAULT_SOCKET, timeout=7, token_file=None, endpoint=None):
         self.path = Path(path).expanduser()
         self.timeout = timeout
+        self.token = load_token(token_file)
+        self.endpoint = validate_endpoint(endpoint) if endpoint is not None else None
+        if self.endpoint is not None and self.token is None:
+            raise ConfigurationError
 
     def call(self, method, params):
         if method not in {"accounts", "list", "search", "get", "codes"}:
             raise ToolError("method_not_found")
         request_id = uuid.uuid4().hex
-        frame = json.dumps({"version": 1, "id": request_id, "method": method,
-                            "params": params}, ensure_ascii=False).encode("utf-8")
+        version = 2 if self.token else 1
+        request = {"version": version, "id": request_id, "method": method, "params": params}
+        if self.token and self.endpoint is None:
+            request["token"] = self.token
+        frame = json.dumps(request, ensure_ascii=False).encode("utf-8")
         if len(frame) > MAX_REQUEST:
             raise ToolError("too_large")
         try:
-            parent, endpoint = self.path.parent.lstat(), self.path.lstat()
-            if (not stat.S_ISDIR(parent.st_mode) or not stat.S_ISSOCK(endpoint.st_mode)
-                    or parent.st_uid != os.geteuid() or endpoint.st_uid != os.geteuid()
-                    or stat.S_IMODE(parent.st_mode) != 0o700
-                    or stat.S_IMODE(endpoint.st_mode) != 0o600):
-                raise ToolError("unauthorized")
-            deadline = time.monotonic() + self.timeout
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(self.timeout)
-                connection.connect(str(self.path))
-                # macOS LOCAL_PEERCRED; Linux SO_PEERCRED supports synthetic CI tests.
-                if sys.platform == "darwin":
-                    import ctypes
-                    libc = ctypes.CDLL(None, use_errno=True)
-                    peer_uid, peer_gid = ctypes.c_uint(), ctypes.c_uint()
-                    getpeereid = libc.getpeereid
-                    getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
-                    getpeereid.restype = ctypes.c_int
-                    if getpeereid(connection.fileno(), ctypes.byref(peer_uid), ctypes.byref(peer_gid)) != 0:
+            if self.endpoint is not None:
+                raw = self.http_call(frame)
+            else:
+                parent, endpoint = self.path.parent.lstat(), self.path.lstat()
+                if (not stat.S_ISDIR(parent.st_mode) or not stat.S_ISSOCK(endpoint.st_mode)
+                        or parent.st_uid != os.geteuid() or endpoint.st_uid != os.geteuid()
+                        or stat.S_IMODE(parent.st_mode) != 0o700
+                        or stat.S_IMODE(endpoint.st_mode) != 0o600):
+                    raise ToolError("unauthorized")
+                deadline = time.monotonic() + self.timeout
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(self.timeout)
+                    connection.connect(str(self.path))
+                    # macOS LOCAL_PEERCRED; Linux SO_PEERCRED supports synthetic CI tests.
+                    if sys.platform == "darwin":
+                        import ctypes
+                        libc = ctypes.CDLL(None, use_errno=True)
+                        peer_uid, peer_gid = ctypes.c_uint(), ctypes.c_uint()
+                        getpeereid = libc.getpeereid
+                        getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+                        getpeereid.restype = ctypes.c_int
+                        if getpeereid(connection.fileno(), ctypes.byref(peer_uid), ctypes.byref(peer_gid)) != 0:
+                            raise ToolError("unauthorized")
+                        uid = peer_uid.value
+                    elif hasattr(socket, "SO_PEERCRED"):
+                        import struct
+                        _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    else:
                         raise ToolError("unauthorized")
-                    uid = peer_uid.value
-                elif hasattr(socket, "SO_PEERCRED"):
-                    import struct
-                    _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                else:
-                    raise ToolError("unauthorized")
-                if uid != os.geteuid():
-                    raise ToolError("unauthorized")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ToolError("timeout")
-                connection.settimeout(remaining)
-                connection.sendall(frame + b"\n")
-                data = bytearray()
-                while b"\n" not in data:
+                    if uid != os.geteuid():
+                        raise ToolError("unauthorized")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ToolError("timeout")
                     connection.settimeout(remaining)
-                    chunk = connection.recv(min(8192, MAX_RESPONSE + 2 - len(data)))
-                    if not chunk:
-                        raise ToolError("unavailable")
-                    data.extend(chunk)
-                    if len(data.partition(b"\n")[0]) > MAX_RESPONSE:
-                        raise ToolError("too_large")
-                raw, _, trailing = data.partition(b"\n")
-                if trailing:
-                    raise ToolError("invalid_response")
+                    connection.sendall(frame + b"\n")
+                    data = bytearray()
+                    while b"\n" not in data:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ToolError("timeout")
+                        connection.settimeout(remaining)
+                        chunk = connection.recv(min(8192, MAX_RESPONSE + 2 - len(data)))
+                        if not chunk:
+                            raise ToolError("unavailable")
+                        data.extend(chunk)
+                        if len(data.partition(b"\n")[0]) > MAX_RESPONSE:
+                            raise ToolError("too_large")
+                    raw, _, trailing = data.partition(b"\n")
+                    if trailing:
+                        raise ToolError("invalid_response")
             response = decode(raw.decode("utf-8"))
             if (not isinstance(response, dict) or type(response.get("version")) is not int
-                    or response["version"] != 1 or response.get("id") != request_id
+                    or response["version"] != version or response.get("id") != request_id
                     or ("result" in response) == ("error" in response)):
                 raise ToolError("invalid_response")
             if "error" in response:
@@ -141,3 +200,68 @@ class SocketClient:
             raise ToolError("timeout") from None
         except (OSError, ValueError, UnicodeError, RecursionError):
             raise ToolError("unavailable") from None
+
+    def http_call(self, frame):
+        url = self.endpoint
+        deadline = time.monotonic() + self.timeout
+        if url.scheme == "https":
+            connection = http.client.HTTPSConnection(url.hostname, url.port,
+                timeout=self.timeout, context=ssl.create_default_context())
+        else:
+            connection = http.client.HTTPConnection(url.hostname, url.port, timeout=self.timeout)
+        timer = None
+        try:
+            connection.connect()
+            wire = connection.sock
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError("timeout")
+
+            def expire():
+                # Enforce a total deadline even during http.client's header parsing.
+                try:
+                    wire.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+            timer = threading.Timer(remaining, expire)
+            timer.daemon = True
+            timer.start()
+            wire.settimeout(max(0.001, deadline - time.monotonic()))
+            connection.request("POST", "/v1/rpc", body=frame, headers={
+                "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+            wire.settimeout(max(0.001, deadline - time.monotonic()))
+            with connection.getresponse() as response:
+                # No redirects, proxy environment, or server diagnostics forwarded.
+                if response.status in {401, 403, 429}:
+                    raise ToolError({401: "unauthorized", 403: "permission_denied", 429: "rate_limited"}[response.status])
+                if response.status not in {200, 400}:
+                    raise ToolError("invalid_response")
+                data = bytearray()
+                while not response.isclosed():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ToolError("timeout")
+                    wire.settimeout(remaining)
+                    chunk = response.read1(min(8192, MAX_RESPONSE + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > MAX_RESPONSE:
+                        raise ToolError("too_large")
+                if response.length not in (None, 0):
+                    raise ToolError("invalid_response")
+                if time.monotonic() >= deadline:
+                    raise ToolError("timeout")
+                if response.status == 400:
+                    failure = decode(bytes(data).decode("utf-8"))
+                    if not isinstance(failure, dict) or "error" not in failure or "result" in failure:
+                        raise ToolError("invalid_response")
+                return bytes(data)
+        except (http.client.HTTPException, OSError):
+            raise ToolError("timeout" if time.monotonic() >= deadline else "invalid_response") from None
+        finally:
+            if timer is not None:
+                timer.cancel()
+                timer.join()
+            connection.close()

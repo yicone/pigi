@@ -25,6 +25,74 @@ configured account, within the same day and count caps. With
 to a fixed 365-day horizon (see History paging below). The billing profile
 is unchanged.
 
+## Token file and HTTPS (ACM-1175)
+
+In Pigi Settings → Agent, create a caller with the intended account/tool grants
+and issue its Token. In a private directory, create an empty file with `umask 077`,
+then paste the Token using an editor (never a shell argument or shell history).
+Run `chmod 600 /absolute/private/pigi-token`. Keep it outside the repository;
+symlinks, multiple hard links, non-regular files, wrong owner, group/world access,
+empty files and malformed Tokens fail closed. Only surrounding CR/LF is removed.
+The accepted shape is `pigi_v1_` + 11 URL-safe characters + `.` + 43 URL-safe characters.
+
+Add optional transport fields to the existing private `oneshot.json` or
+`oneshot-full.json`; account/profile/sender restrictions stay unchanged:
+
+```json
+{
+  "account": "reader@example.com",
+  "token_file": "/absolute/private/pigi-token",
+  "endpoint": "https://mini.example-tailnet.ts.net"
+}
+```
+
+This is the full-profile shape; billing also requires its existing `senders`
+array. Omit `endpoint` to use the local socket. CLI overrides go **after the
+profile and before the command**, for example:
+
+```sh
+pigi_oneshot.sh full --token-file /absolute/private/pigi-token --endpoint https://mini.example-tailnet.ts.net accounts
+```
+
+Alternatively load `PIGI_TOKEN` from a private file into the environment:
+
+```sh
+IFS= read -r PIGI_TOKEN < /absolute/private/pigi-token
+export PIGI_TOKEN
+pigi_oneshot.sh full accounts
+unset PIGI_TOKEN
+```
+
+CLI `--token-file` wins over configured `token_file`, which wins over `PIGI_TOKEN`;
+a bad selected file never falls back to the environment. There is no `--token`
+argument. The launcher preserves only this credential environment input in
+addition to its fixed environment; it carries the value via a private descriptor,
+never as a subprocess argument. Tokens never enter audit rows or error messages.
+Transport configuration failures exit 2 before any connection. Existing account
+selection and command rejection contracts remain in force.
+
+Local calls use v2 with a Token and v1 without one. HTTPS always requires a Token,
+uses `Authorization: Bearer …`, and sends a v2 body without a `token` field to
+`POST /v1/rpc`. TLS certificates and hostnames are verified; redirects and proxy
+environment variables are ignored. Only literal `http://127.0.0.1:PORT` and
+`http://[::1]:PORT` are accepted for loopback tests. The response cap is 2 MiB
+and the total transport deadline is seven seconds.
+
+For a separately approved Tailscale setup, enable Pigi's loopback HTTP service
+and use its displayed port (replace `PORT`):
+
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:PORT
+tailscale serve status
+# To stop this HTTPS mapping:
+tailscale serve --https=443 off
+```
+
+Use the HTTPS hostname shown by Serve as `endpoint`. This requires tailnet HTTPS
+certificates; see the [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
+These are configuration examples; no service or Tailscale setting is changed by
+this implementation. The frozen SSH wrapper remains frozen.
+
 ## Invocation
 
 Bots currently invoke `tools/pigi-mcp/pigi_oneshot.sh` by executing locally on
@@ -357,10 +425,11 @@ does not create that file.
 
 `pigi_oneshot.sh` (POSIX sh, mode 0755) fixes `PATH`, resets `IFS`, sets umask
 077 and unsets every interpreter-influencing variable (`BASH_ENV`, `ENV`,
-`CDPATH`, all `PYTHON*`). It then `exec env -i` a pinned interpreter
+`CDPATH`, all `PYTHON*`). It then runs `env -i` with a pinned interpreter
 (`/Users/tr/.pyenv/versions/3.11.13/bin/python3`) with a whitelisted
 environment — `HOME`, `PATH`, `LANG`, `LC_ALL`, and the flag
-`PIGI_ONESHOT_LAUNCHER=trusted-entry-v1` — and the flags `-I -S -B -X utf8`
+`PIGI_ONESHOT_LAUNCHER=trusted-entry-v1`, plus optional `PIGI_TOKEN` restored
+from fd 3 by a stdlib bootstrap — and the flags `-I -S -B -X utf8`
 (isolated mode: ignore env vars and user site; no site processing, so no
 `sitecustomize`/`usercustomize`/`.pth`; no `.pyc` writes; UTF-8 stdio). Only
 `"$@"` passes through. If the pinned interpreter is not executable or the
@@ -388,9 +457,10 @@ The process umask is 077.
 
 The MCP session spawns `pigi_mcp.py --account <configured account> --socket
 <default agent.sock> --audit-db <default audit>` as a child with the same
-minimal environment; the child's stderr is captured and discarded so it can
-never leak into ours. The script itself reads only the config file; it never
-opens `mail.db`, the Keychain, the network, or any other file. Writes are
+minimal environment plus optional `PIGI_TOKEN`; transport options are forwarded
+without a plaintext Token argument. The child's stderr is captured and discarded so it can
+never leak into ours. The script validates its config and optional Token file; the adapter alone
+opens the selected socket or HTTPS endpoint. Neither opens `mail.db` or the Keychain. Writes are
 limited to what the adapter itself does (its `tool_calls` audit DB).
 
 ## Audit

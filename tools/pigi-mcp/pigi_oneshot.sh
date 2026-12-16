@@ -6,12 +6,12 @@
 # script's first line; no in-script check can prevent that. This launcher is
 # therefore the ONLY supported entry: it scrubs the environment with `env -i`,
 # then runs a pinned interpreter with `-I -S -B -X utf8` — no environment
-# variables, no user site-packages, no .pth processing, explicit UTF-8 stdio —
+# hooks, no user site-packages, no .pth processing, explicit UTF-8 stdio —
 # and marks the run with the trusted-entry flag the script's gate requires.
 # The script refuses (exit 9) when started any other way.
 #
-# Authorization inputs are the literals below only — never the caller's
-# environment or arguments beyond the fixed pass-through "$@".
+# The account/profile stay pinned. PIGI_TOKEN is the sole credential environment
+# input; carry it through fd 3 so it never appears in a process argument.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 IFS=$(printf ' \t\nx'); IFS=${IFS%x}
@@ -42,7 +42,19 @@ INTERNAL_ERROR='{"contentTrust":"untrusted","error":"internal_error"}'
 OUT=$( env -i HOME="$PIGI_OS_HOME" PATH="$PATH" \
     LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
     PIGI_ONESHOT_LAUNCHER=trusted-entry-v1 \
-    "$PIGI_OS_PYTHON" -I -S -B -X utf8 "$PIGI_OS_SCRIPT" "$@" 2>/dev/null
+    PIGI_TOKEN_PRESENT="${PIGI_TOKEN+x}" \
+    "$PIGI_OS_PYTHON" -I -S -B -X utf8 -c '
+import os, runpy, sys
+present = os.environ.pop("PIGI_TOKEN_PRESENT", "")
+with os.fdopen(3, "rb") as source:
+    raw = source.read(4098)
+if present:
+    os.environ["PIGI_TOKEN"] = raw[:-1].decode("utf-8", "surrogateescape") if len(raw) <= 4097 else "invalid"
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "$PIGI_OS_SCRIPT" "$@" 3<<PIGI_TOKEN_INPUT 2>/dev/null
+${PIGI_TOKEN-}
+PIGI_TOKEN_INPUT
     printf 'x%s' "$?" )
 STATUS=${OUT##*x}
 OUT=${OUT%x*}

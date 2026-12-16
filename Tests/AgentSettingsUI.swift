@@ -20,7 +20,7 @@ private func require(_ condition: Bool, _ description: String) throws {
 private extension LocalEngine {
     func openSettingsFixture(_ path: String) throws {
         let fixture = try Store(path: path)
-        for statement in Self.schema { try fixture.run(statement) }
+        try Self.prepareDatabase(fixture)
         store = fixture
     }
 
@@ -85,6 +85,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
     let path: String
     var engine = LocalEngine()
     let window: NSWindow
+    let clipboard = NSPasteboard.withUniqueName()
     var host: NSHostingView<AgentSettingsPage>!
     var busy = false
     var fixtureFailure: String?
@@ -108,7 +109,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
 
     func rebuild() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 1060, height: 800))
-        host = NSHostingView(rootView: AgentSettingsPage(engine: engine))
+        host = NSHostingView(rootView: AgentSettingsPage(engine: engine, service: AgentServiceSettings(defaults: UserDefaults(suiteName: "pigi.synthetic.settings.ui")!, engine: engine, socketURL: URL(fileURLWithPath: path + ".sock")), tokenClipboard: AgentTokenClipboard(pasteboard: clipboard)))
         host.frame = NSRect(x: 0, y: 0, width: 1060, height: 744)
         host.autoresizingMask = [.width, .height]
         container.addSubview(host)
@@ -164,7 +165,11 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
             }
             return nil
         }
-        return walk(window, depth: 0)
+        if let found = walk(window, depth: 0) { return found }
+        for sheet in window.sheets {
+            if let found = walk(sheet, depth: 0) { return found }
+        }
+        return nil
     }
 
     func wait(_ description: String, _ ready: () -> Bool) async throws {
@@ -177,7 +182,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         func dump(_ object: Any, _ depth: Int) {
             guard depth < 8, let object = object as? NSObject else { return }
             let node = FixtureAXNode(object: object)
-            print("AX: \(depth) \(type(of: object)) id=\(node.identifier ?? "nil") value=\(String(describing: node.accessibilityValue()))")
+            print("AX: \(depth) \(type(of: object)) id=\(node.identifier ?? "nil") value=\(node.identifier == "agent.token.once" ? "<redacted>" : String(describing: node.accessibilityValue()))")
             for child in node.children.prefix(15) { dump(child, depth + 1) }
         }
         dump(window, 0)
@@ -185,7 +190,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
     }
 
     func press(_ id: String) async throws {
-        try await wait(id) { element(id) != nil && !busy }
+        try await wait(id) { element(id)?.isAccessibilityEnabled() == true && !busy }
         let node = element(id)!
         try require(node.isAccessibilityEnabled(), "Control disabled: " + id)
         try require(node.accessibilityPerformPress(), "Native control did not accept press: " + id)
@@ -193,6 +198,20 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         // Allow the native action and its asynchronous save/reload to enter the main run loop.
         try await Task.sleep(for: .milliseconds(100))
         try await wait("fixture action") { !busy }
+    }
+
+    func fill(_ id: String, _ value: String) async throws {
+        try await wait(id) { element(id) != nil }
+        let node = element(id)!
+        // Use the native text field and its AppKit editing action, never a SwiftUI Binding.
+        guard let field = (node.object as? NSTextField) ?? ((node.object as? NSCell)?.controlView as? NSTextField) else {
+            throw FixtureError.failed("Native text entry unavailable: " + id)
+        }
+        window.makeFirstResponder(field)
+        guard let editor = field.currentEditor() as? NSTextView else { throw FixtureError.failed("No native field editor: " + id) }
+        editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        window.makeFirstResponder(nil)
+        try await Task.sleep(for: .milliseconds(100))
     }
 
     func checked(_ capability: String) -> Bool? {
@@ -204,6 +223,19 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
     }
 
     func test() async throws {
+        // Only the OS pasteboard resource is isolated; copy/expiry/cleanup are production code.
+        let policy = AgentTokenClipboard(pasteboard: clipboard)
+        policy.copy("synthetic-secret")
+        try require(clipboard.types?.contains(.init("org.nspasteboard.ConcealedType")) == true, "Missing concealed marker")
+        clipboard.clearContents(); clipboard.setString("newer-user-value", forType: .string)
+        policy.clear()
+        try require(clipboard.string(forType: .string) == "newer-user-value", "Cleanup erased newer clipboard")
+        clipboard.clearContents()
+        policy.copy("synthetic-expiring-secret")
+        try await Task.sleep(for: .seconds(31))
+        try require(clipboard.string(forType: .string) == nil, "Production 30-second expiry failed")
+        print("PASS: production clipboard policy expires secrets and preserves newer clipboard values")
+
         try await wait("initial page") { checked("read") == true && checked("draft") == true && checked("organize") == false }
         try await press("agent.read.fixture@example.invalid")
         try await wait("read saved") { checked("read") == false }
@@ -250,6 +282,50 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try await press("agent.refresh")
         try await wait("load recovered") { element("agent.failure") == nil && element("agent.audit.result.206") != nil }
         print("PASS: load error is visible and refresh recovers")
+
+        try await fill("agent.caller.name", "Synthetic caller")
+        try await press("agent.caller.create")
+        try await wait("caller created") { element("agent.token.issue") != nil }
+        let caller = try await engine.agentCallers().first!
+        try await press("agent.caller.enabled." + caller.id)
+        try await wait("caller disabled") { element("agent.token.issue")?.isAccessibilityEnabled() == false }
+        try await press("agent.caller.enabled." + caller.id)
+        try await wait("caller enabled") { element("agent.token.issue")?.isAccessibilityEnabled() == true }
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await press("agent.grant.read.fixture@example.invalid")
+        let grants = try await engine.agentCallerGrants(callerID: caller.id)
+        try require(grants.first?.canCodes == true && grants.first?.canRead == true, "Caller grants did not save")
+        for index in 0..<2 {
+            if index == 1 { try await press("agent.token.expiring") }
+            try await press("agent.token.issue")
+            try await wait("one-time token sheet") { element("agent.token.once") != nil }
+            try await press("agent.token.copy")
+            let copied = clipboard.string(forType: .string) ?? ""
+            try require(copied.hasPrefix("pigi_v1_") && copied.count == 63, "Copy did not reach private test pasteboard")
+            try await press("agent.token.close")
+            try require(clipboard.string(forType: .string) == nil, "Production cleanup left token on pasteboard")
+            try await wait("one-time sheet dismissed") { element("agent.token.once") == nil }
+        }
+        try await wait("two card limit") { element("agent.token.limit") != nil && element("agent.token.issue")?.isAccessibilityEnabled() == false }
+        let tokens = try await engine.agentTokens(callerID: caller.id)
+        try require(tokens[0].expiresAt == nil && tokens[1].expiresAt != nil, "Optional expiry mismatch")
+        try await press("agent.token.revoke." + tokens[0].id)
+        try await press("agent.token.confirmRevoke")
+        try await wait("revocation permits rotation") { element("agent.token.issue")?.isAccessibilityEnabled() == true && element("agent.token.limit") == nil }
+        let revoked = try await engine.agentTokens(callerID: caller.id)
+        try require(revoked.first?.revokedAt != nil, "Revocation did not persist")
+        try await press("agent.service.requireToken")
+        try await fill("agent.service.port", "0")
+        try await press("agent.service.savePort")
+        try await wait("invalid port error") { element("agent.failure") != nil }
+        try await fill("agent.service.port", "8877")
+        try await press("agent.service.savePort")
+        try await wait("valid port clears error") { element("agent.failure") == nil }
+        try await press("fixture.reopen")
+        try await wait("caller state reopened") { element("agent.token.issue") != nil }
+        let after = try await engine.agentCallerGrants(callerID: caller.id)
+        try require(after.first?.canCodes == true && after.first?.canRead == true, "Caller grants lost after reopen")
+        print("PASS: native caller create/disable, per-mailbox grants, one-time issuance/dismissal, two-card cap, confirmed revocation, gate/port controls and persisted reopen")
 
         try await press("fixture.empty")
         try await wait("empty accounts and audit") { element("agent.emptyAccounts") != nil && element("agent.emptyAudit") != nil }
@@ -328,6 +404,7 @@ struct AgentSettingsUI {
                 throw FixtureError.failed("Use Tests/agent-settings-ui.sh [--test|--manual|--peer-smoke|--peer-server]")
             }
             let root = URL(fileURLWithPath: CommandLine.arguments[1])
+            UserDefaults(suiteName: "pigi.synthetic.settings.ui")!.removePersistentDomain(forName: "pigi.synthetic.settings.ui")
             try proveIsolation(root)
             if CommandLine.arguments[2].hasPrefix("--peer-") {
                 peerFixture(root, smoke: CommandLine.arguments[2] == "--peer-smoke")
@@ -350,7 +427,7 @@ struct AgentSettingsUI {
                 } catch { fputs("FAIL: \(error)\n", stderr); exit(1) }
             }
             if CommandLine.arguments[2] == "--test" {
-                DispatchQueue.global().asyncAfter(deadline: .now() + 60) { _exit(124) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 90) { _exit(124) }
             }
             app.run()
         } catch { fputs("FAIL before GUI: \(error)\n", stderr); exit(1) }

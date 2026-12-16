@@ -7,13 +7,11 @@ struct AgentSettingsPage: View {
     let engine: LocalEngine
 
     @ObservedObject private var service: AgentServiceSettings
-    private let copyToken: (String) -> Void
+    @StateObject private var tokenClipboard: AgentTokenClipboard
     init(engine: LocalEngine = .shared, service: AgentServiceSettings = .shared,
-         copyToken: @escaping (String) -> Void = {
-             NSPasteboard.general.clearContents()
-             NSPasteboard.general.setString($0, forType: .string)
-         }) {
-        self.engine = engine; self.service = service; self.copyToken = copyToken
+         tokenClipboard: AgentTokenClipboard? = nil) {
+        self.engine = engine; self.service = service
+        _tokenClipboard = StateObject(wrappedValue: tokenClipboard ?? AgentTokenClipboard())
     }
     @State private var callers: [AgentCaller] = []
     @State private var selectedCaller = ""
@@ -108,23 +106,24 @@ struct AgentSettingsPage: View {
             }
             .padding(32)
         }
+        .onDisappear { tokenClipboard.clear(); plaintext = nil }
         .task { port = String(service.configuration.httpPort); await reload() }
         .onChange(of: selectedCaller) { _, _ in loadedCaller = ""; grants = []; tokens = []; Task { await reloadSelected() } }
         .onChange(of: auditCaller) { _, _ in offset = 0; Task { await reload() } }
         .onChange(of: auditResult) { _, _ in offset = 0; Task { await reload() } }
-        .sheet(isPresented: Binding(get: { plaintext != nil }, set: { if !$0 { plaintext = nil } }), onDismiss: { plaintext = nil; copied = false }) {
+        .sheet(isPresented: Binding(get: { plaintext != nil }, set: { if !$0 { tokenClipboard.clear(); plaintext = nil } }), onDismiss: { tokenClipboard.clear(); plaintext = nil; copied = false }) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("新卡仅显示这一次").font(.headline)
-                Text("关闭后无法再次查看。请保存到调用方的安全配置中，勿写入日志。")
+                Text("关闭后无法再次查看。复制内容会在关闭或 30 秒后清除；请及时粘贴到安全配置中。")
                 // No text selection: copying is an explicit action; this value never enters metadata or audit.
                 Text(plaintext ?? "").font(.system(.body, design: .monospaced)).accessibilityIdentifier("agent.token.once")
                 HStack {
                     Button(copied ? "已复制" : "复制令牌") {
                         guard let plaintext else { return }
-                        copyToken(plaintext)
+                        tokenClipboard.copy(plaintext)
                         copied = true
                     }.accessibilityIdentifier("agent.token.copy")
-                    Button("关闭") { plaintext = nil; copied = false }.accessibilityIdentifier("agent.token.close")
+                    Button("关闭") { tokenClipboard.clear(); plaintext = nil; copied = false }.accessibilityIdentifier("agent.token.close")
                 }
             }.padding(24).frame(width: 600)
         }

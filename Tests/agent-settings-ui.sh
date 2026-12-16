@@ -37,7 +37,7 @@ while IFS= read -r source; do
 done < <(find "$ROOT/Sources/PigiCore" -name '*.swift' | sort)
 bash "$ROOT/Tests/isolate-support.sh" xcrun swiftc -disable-sandbox -swift-version 5 -D PIGI_REGRESSION -parse-as-library \
     -target "$(uname -m)-apple-macosx15.0" -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
-    "${SOURCES[@]}" "$ROOT/Pigi/PageHeader.swift" "$ROOT/Pigi/AgentSettingsPage.swift" \
+    "${SOURCES[@]}" "$ROOT/Pigi/PageHeader.swift" "$ROOT/Pigi/AgentSettingsPage.swift" "$ROOT/Pigi/AgentTokenClipboard.swift" \
     "$ROOT/Tests/AgentSettingsUI.swift" -lsqlite3 -lz \
     -o "$TEST_BUILD/pigi-agent-settings-fixture"
 

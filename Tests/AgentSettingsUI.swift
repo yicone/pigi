@@ -109,9 +109,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
 
     func rebuild() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 1060, height: 800))
-        host = NSHostingView(rootView: AgentSettingsPage(engine: engine, service: AgentServiceSettings(defaults: UserDefaults(suiteName: "pigi.synthetic.settings.ui")!, engine: engine, socketURL: URL(fileURLWithPath: path + ".sock")), copyToken: { [clipboard] value in
-            clipboard.clearContents(); clipboard.setString(value, forType: .string)
-        }))
+        host = NSHostingView(rootView: AgentSettingsPage(engine: engine, service: AgentServiceSettings(defaults: UserDefaults(suiteName: "pigi.synthetic.settings.ui")!, engine: engine, socketURL: URL(fileURLWithPath: path + ".sock")), tokenClipboard: AgentTokenClipboard(pasteboard: clipboard)))
         host.frame = NSRect(x: 0, y: 0, width: 1060, height: 744)
         host.autoresizingMask = [.width, .height]
         container.addSubview(host)
@@ -225,6 +223,19 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
     }
 
     func test() async throws {
+        // Only the OS pasteboard resource is isolated; copy/expiry/cleanup are production code.
+        let policy = AgentTokenClipboard(pasteboard: clipboard)
+        policy.copy("synthetic-secret")
+        try require(clipboard.types?.contains(.init("org.nspasteboard.ConcealedType")) == true, "Missing concealed marker")
+        clipboard.clearContents(); clipboard.setString("newer-user-value", forType: .string)
+        policy.clear()
+        try require(clipboard.string(forType: .string) == "newer-user-value", "Cleanup erased newer clipboard")
+        clipboard.clearContents()
+        policy.copy("synthetic-expiring-secret")
+        try await Task.sleep(for: .seconds(31))
+        try require(clipboard.string(forType: .string) == nil, "Production 30-second expiry failed")
+        print("PASS: production clipboard policy expires secrets and preserves newer clipboard values")
+
         try await wait("initial page") { checked("read") == true && checked("draft") == true && checked("organize") == false }
         try await press("agent.read.fixture@example.invalid")
         try await wait("read saved") { checked("read") == false }
@@ -291,8 +302,8 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
             try await press("agent.token.copy")
             let copied = clipboard.string(forType: .string) ?? ""
             try require(copied.hasPrefix("pigi_v1_") && copied.count == 63, "Copy did not reach private test pasteboard")
-            clipboard.clearContents()
             try await press("agent.token.close")
+            try require(clipboard.string(forType: .string) == nil, "Production cleanup left token on pasteboard")
             try await wait("one-time sheet dismissed") { element("agent.token.once") == nil }
         }
         try await wait("two card limit") { element("agent.token.limit") != nil && element("agent.token.issue")?.isAccessibilityEnabled() == false }
@@ -416,7 +427,7 @@ struct AgentSettingsUI {
                 } catch { fputs("FAIL: \(error)\n", stderr); exit(1) }
             }
             if CommandLine.arguments[2] == "--test" {
-                DispatchQueue.global().asyncAfter(deadline: .now() + 60) { _exit(124) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 90) { _exit(124) }
             }
             app.run()
         } catch { fputs("FAIL before GUI: \(error)\n", stderr); exit(1) }

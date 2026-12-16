@@ -157,10 +157,9 @@ private struct WindowOpener: ViewModifier {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let agentService = AgentSocketServer(audit: { event in
-        Logger(subsystem: "one.yic.pigi", category: "agent").info("method=\(event.method, privacy: .public) outcome=\(event.outcome, privacy: .public) duration_ms=\(event.durationMilliseconds)")
-    })
+    private var agentService: AgentServiceSettings { .shared }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do { try agentService.start() }

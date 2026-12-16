@@ -86,10 +86,15 @@ extension LocalEngine {
     }
 
     /// Human-facing bounded audit view; never exposed as an agent tool.
-    public func agentActions(limit: Int = 100, offset: Int = 0) throws -> [AgentAction] {
+    public func agentActions(limit: Int = 100, offset: Int = 0, callerID: String? = nil, result: String? = nil) throws -> [AgentAction] {
         guard (1...200).contains(limit), (0...1_000_000).contains(offset) else { throw AgentProtocol.Failure.make("invalid_request") }
-        return try db().query("SELECT rowid,* FROM agent_actions ORDER BY rowid DESC LIMIT ? OFFSET ?",
-                              [.int(limit), .int(offset)]).map {
+        var conditions: [String] = []
+        var values: [SQLValue] = []
+        if let callerID { conditions.append("caller_id=?"); values.append(.text(callerID)) }
+        if let result { conditions.append("result=?"); values.append(.text(result)) }
+        let filter = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
+        values += [.int(limit), .int(offset)]
+        return try db().query("SELECT rowid,* FROM agent_actions" + filter + " ORDER BY rowid DESC LIMIT ? OFFSET ?", values).map {
             .init(id: Int64($0["rowid"]?.int ?? 0), ts: $0["ts"]?.int ?? 0, tool: $0["tool"]?.text ?? "invalid",
                   account: $0["account"]?.text, target: $0["target"]?.text,
                   argsHash: $0["args_hash"]?.text ?? "", result: $0["result"]?.text ?? "internal_error",

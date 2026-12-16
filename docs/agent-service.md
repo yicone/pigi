@@ -19,9 +19,15 @@ Token files must be same-user regular files, not symlinks, have exactly one hard
 link and no group/world permissions (`chmod 600`). Content must have the issued
 `pigi_v1_` shape after stripping surrounding CR/LF. TLS trust and hostname checks
 are mandatory; no redirects or environment proxies are followed. Non-loopback
-HTTP, URL credentials, queries and fragments are rejected. Seven-second deadlines,
-request/response caps, ID/version/trust validation and tool restrictions apply to
-both transports. Server authentication, account grants and revocation remain
+HTTP, URL credentials, queries and fragments are rejected. Remote calls use one
+seven-second budget starting before worker startup, including DNS/TCP/TLS and all
+request/response I/O. A private disposable Python worker makes blocking resolution
+forcibly cancellable: on expiry the caller kills and reaps it before returning
+`timeout`, with only OS scheduling/cleanup latency beyond the budget. No resolver
+thread or late request survives cancellation. Worker input (including credentials)
+uses stdin, never process arguments. Unix calls retain their existing seven-second
+socket deadline. Both transports enforce request/response caps, ID/version/trust
+validation and tool restrictions. Server authentication, account grants and revocation remain
 engine decisions; client validation does not grant access.
 
 See [Token setup and minimal Tailscale Serve commands](pigi-oneshot.md#token-file-and-https-acm-1175)

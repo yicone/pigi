@@ -10,7 +10,7 @@ import socket
 import stat
 import sys
 import time
-import threading
+import subprocess
 import uuid
 
 DEFAULT_SOCKET = Path.home() / "Library/Application Support/pigi/agent.sock"
@@ -202,14 +202,50 @@ class SocketClient:
             raise ToolError("unavailable") from None
 
     def http_call(self, frame):
-        url = self.endpoint
+        # DNS resolution is not interruptible by socket timeouts. Isolate the
+        # entire exchange in a disposable process, including TLS setup/connect.
+        # Credentials and requests travel through stdin, never process arguments.
         deadline = time.monotonic() + self.timeout
+        payload = json.dumps({"endpoint": self.endpoint.geturl(), "token": self.token,
+                              "timeout": self.timeout, "deadline": deadline, "frame": frame.decode("utf-8")}).encode("utf-8")
+        worker = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve())],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={key: os.environ[key] for key in ("HOME", "PATH") if key in os.environ})
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(worker.args, self.timeout)
+            raw, error = worker.communicate(payload, timeout=remaining)
+            if time.monotonic() >= deadline:
+                raise ToolError("timeout")
+            if worker.returncode:
+                code = error.decode("ascii", errors="replace")
+                raise ToolError(code if code in ERRORS else "invalid_response")
+            if len(raw) > MAX_RESPONSE:
+                raise ToolError("too_large")
+            return raw
+        except subprocess.TimeoutExpired:
+            raise ToolError("timeout") from None
+        finally:
+            # No abandoned resolver threads or late requests after a timeout.
+            # Always reap even when a caller interrupts communicate().
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate()
+
+    def _http_exchange(self, frame, deadline=None):
+        """Worker-only network I/O; the parent owns the enforceable deadline."""
+        url = self.endpoint
+        deadline = time.monotonic() + self.timeout if deadline is None else deadline
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError("timeout")
         if url.scheme == "https":
             connection = http.client.HTTPSConnection(url.hostname, url.port,
-                timeout=self.timeout, context=ssl.create_default_context())
+                timeout=remaining, context=ssl.create_default_context())
         else:
-            connection = http.client.HTTPConnection(url.hostname, url.port, timeout=self.timeout)
-        timer = None
+            connection = http.client.HTTPConnection(url.hostname, url.port, timeout=remaining)
         try:
             connection.connect()
             wire = connection.sock
@@ -217,16 +253,6 @@ class SocketClient:
             if remaining <= 0:
                 raise ToolError("timeout")
 
-            def expire():
-                # Enforce a total deadline even during http.client's header parsing.
-                try:
-                    wire.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-            timer = threading.Timer(remaining, expire)
-            timer.daemon = True
-            timer.start()
             wire.settimeout(max(0.001, deadline - time.monotonic()))
             connection.request("POST", "/v1/rpc", body=frame, headers={
                 "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
@@ -261,7 +287,29 @@ class SocketClient:
         except (http.client.HTTPException, OSError):
             raise ToolError("timeout" if time.monotonic() >= deadline else "invalid_response") from None
         finally:
-            if timer is not None:
-                timer.cancel()
-                timer.join()
             connection.close()
+
+
+def _http_worker():
+    try:
+        data = sys.stdin.buffer.read(MAX_REQUEST * 6 + 8193)
+        if len(data) > MAX_REQUEST * 6 + 8192:
+            raise ToolError("too_large")
+        request = decode(data.decode("utf-8"))
+        os.environ["PIGI_TOKEN"] = request["token"]
+        client = SocketClient(endpoint=request["endpoint"], timeout=request["timeout"])
+        frame = request["frame"].encode("utf-8")
+        if len(frame) > MAX_REQUEST:
+            raise ToolError("too_large")
+        sys.stdout.buffer.write(client._http_exchange(frame, deadline=request["deadline"]))
+        return 0
+    except ToolError as error:
+        sys.stderr.write(error.code if error.code in ERRORS else "invalid_response")
+    except Exception:
+        # Do not expose TLS, resolver or HTTP diagnostics (or a traceback).
+        sys.stderr.write("invalid_response")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_http_worker())

@@ -242,7 +242,7 @@ class TokenTransportTests(unittest.TestCase):
                                ('large', 'too_large'), ('slow', 'timeout'), ('slow_headers', 'timeout'), ('missing', 'not_found'),
                                ('permission', 'permission_denied'), ('limited', 'rate_limited')]:
             with self.subTest(mode=mode), http_fixture(mode) as (endpoint, requests):
-                client = transport.SocketClient(token_file=self.token_file, endpoint=endpoint, timeout=.15 if mode in {'slow', 'slow_headers'} else 2)
+                client = transport.SocketClient(token_file=self.token_file, endpoint=endpoint, timeout=.4 if mode in {'slow', 'slow_headers'} else 2)
                 with self.assertRaises(transport.ToolError) as caught:
                     client.call('accounts', {})
                 self.assertEqual(caught.exception.code, expected)
@@ -254,7 +254,7 @@ class TokenTransportTests(unittest.TestCase):
             cls.return_value.connect.side_effect = OSError('synthetic')
             client = transport.SocketClient(token_file=self.token_file, endpoint='https://example.test')
             with self.assertRaises(transport.ToolError):
-                client.call('accounts', {})
+                client._http_exchange(b'{}')
             context = cls.call_args.kwargs['context']
             import ssl
             self.assertTrue(context.check_hostname)
@@ -275,10 +275,61 @@ class TokenTransportTests(unittest.TestCase):
             self.assertEqual(requests, [])
             trusted = ssl.create_default_context(cafile=cert)
             with patch('transport.ssl.create_default_context', return_value=trusted):
-                self.assertEqual(transport.SocketClient(token_file=self.token_file, endpoint=endpoint).call('accounts', {})['accounts'], [])
+                client = transport.SocketClient(token_file=self.token_file, endpoint=endpoint)
+                response = json.loads(client._http_exchange(b'{"id":"fixture"}'))
+                self.assertEqual(response['result']['accounts'], [])
                 with self.assertRaises(transport.ToolError):
-                    transport.SocketClient(token_file=self.token_file, endpoint=endpoint.replace('127.0.0.1', 'localhost')).call('accounts', {})
+                    transport.SocketClient(token_file=self.token_file, endpoint=endpoint.replace('127.0.0.1', 'localhost'))._http_exchange(b'{}')
             self.assertEqual(len(requests), 1)
+
+    def test_total_deadline_kills_dns_tcp_and_tls_workers(self):
+        # Inject blocking calls into a throwaway worker module, never the App.
+        # Marker files prove each phase was entered; all workers must be reaped
+        # before call returns, preventing delayed requests after cancellation.
+        import textwrap
+        original = Path(transport.__file__).read_text()
+        for phase in ('dns', 'tcp', 'tls'):
+            with self.subTest(phase=phase), http_fixture() as (endpoint, requests):
+                entered = self.root / (phase + '-entered')
+                late = self.root / (phase + '-late')
+                injection = textwrap.dedent(f"""
+                    def block_phase(*args, **kwargs):
+                        Path({str(entered)!r}).write_text("entered")
+                        time.sleep(1.2)
+                        Path({str(late)!r}).write_text("late")
+                        raise OSError("synthetic delayed failure")
+                """)
+                injection += {'dns': 'socket.getaddrinfo = block_phase',
+                              'tcp': 'socket.socket.connect = block_phase',
+                              'tls': 'ssl.SSLSocket.do_handshake = block_phase'}[phase] + '\n'
+                source = self.root / (phase + '-transport.py')
+                source.write_text(original.replace('if __name__ == "__main__":', injection + '\nif __name__ == "__main__":'))
+                spawned = []
+                popen = subprocess.Popen
+
+                def observe(*args, **kwargs):
+                    child = popen(*args, **kwargs)
+                    spawned.append(child)
+                    return child
+
+                # TLS only needs a TCP listener: handshake is blocked before I/O.
+                if phase == 'tls':
+                    endpoint = endpoint.replace('http:', 'https:')
+                client = transport.SocketClient(token_file=self.token_file, endpoint=endpoint, timeout=.4)
+                start = time.monotonic()
+                with patch.object(transport, '__file__', str(source)), patch('transport.subprocess.Popen', side_effect=observe):
+                    with self.assertRaises(transport.ToolError) as caught:
+                        client.call('accounts', {})
+                elapsed = time.monotonic() - start
+                self.assertEqual(caught.exception.code, 'timeout')
+                self.assertTrue(entered.exists(), phase + ' was not reached')
+                self.assertLess(elapsed, .85, phase + ' exceeded total budget tolerance')
+                self.assertFalse(late.exists())
+                self.assertEqual(requests, [])
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].returncode)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(spawned[0].pid, os.WNOHANG)
 
     def test_cli_rejections_are_fixed_and_exit_two(self):
         env = {'HOME': str(self.root), 'PATH': '/usr/bin:/bin', 'PIGI_TOKEN': TOKEN}

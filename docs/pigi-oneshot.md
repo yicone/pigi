@@ -76,7 +76,13 @@ uses `Authorization: Bearer …`, and sends a v2 body without a `token` field to
 `POST /v1/rpc`. TLS certificates and hostnames are verified; redirects and proxy
 environment variables are ignored. Only literal `http://127.0.0.1:PORT` and
 `http://[::1]:PORT` are accepted for loopback tests. The response cap is 2 MiB
-and the total transport deadline is seven seconds.
+and the remote exchange has one seven-second budget, starting before worker
+startup and covering DNS, TCP connection, TLS setup/handshake, request and response.
+Each remote call runs in a private disposable Python subprocess. On expiry the
+caller kills and reaps that process before returning `timeout`; no resolver thread
+or late request is left running. Process termination/reaping adds small OS scheduling
+latency to the budget; this is not a real-time scheduling guarantee. Credentials
+travel to the worker through stdin, never command-line arguments.
 
 For a separately approved Tailscale setup, enable Pigi's loopback HTTP service
 and use its displayed port (replace `PORT`):

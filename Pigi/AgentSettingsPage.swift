@@ -45,6 +45,7 @@ struct AgentSettingsPage: View {
     @State private var authorizedOnly = true
     @State private var creating = false
     @State private var issuing = false
+    @State private var showingInactive = false
 
     private var filteredAccounts: [AgentAccountAccess] {
         accounts.filter { (mailboxSearch.isEmpty || $0.account.localizedCaseInsensitiveContains(mailboxSearch)) &&
@@ -278,9 +279,18 @@ struct AgentSettingsPage: View {
                     ScrollView {
                         VStack(alignment: .leading) {
                             ForEach(tokens.filter { $0.isActive() }) { token in tokenRow(token) }
-                            DisclosureGroup("已失效 \(tokens.filter { !$0.isActive() }.count) 张") {
+                            Button {
+                                showingInactive.toggle()
+                            } label: {
+                                Label("已失效 \(tokens.filter { !$0.isActive() }.count) 张",
+                                      systemImage: showingInactive ? "chevron.down" : "chevron.right")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("agent.tokens.inactive")
+                            .accessibilityValue(showingInactive ? "已展开" : "已折叠")
+                            if showingInactive {
                                 ForEach(tokens.filter { !$0.isActive() }) { token in tokenRow(token) }
-                            }.accessibilityIdentifier("agent.tokens.inactive")
+                            }
                         }
                     }.frame(maxHeight: 100)
                 }
@@ -301,7 +311,7 @@ struct AgentSettingsPage: View {
                 }
             } else { ContentUnavailableView("暂无调用方", systemImage: "person.crop.circle") }
         }.disabled(saving)
-        .onChange(of: selectedCaller) { _, _ in grantSearch = "" }
+        .onChange(of: selectedCaller) { _, _ in grantSearch = ""; showingInactive = false }
     }
 
     private func tokenRow(_ token: AgentToken) -> some View {

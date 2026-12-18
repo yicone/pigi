@@ -410,6 +410,31 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try require(element("agent.token.status." + tokens[0].id) == nil, "Inactive card must start collapsed")
         let revoked = try await engine.agentTokens(callerID: caller.id)
         try require(revoked.first?.revokedAt != nil, "Revocation did not persist")
+        // Synthetic setup only: issue a short-lived card, then let wall-clock expiry occur.
+        _ = try await engine.issueAgentToken(callerID: caller.id,
+                                             expiresAt: Int(Date().timeIntervalSince1970 * 1000) + 500)
+        let withExpiry = try await engine.agentTokens(callerID: caller.id)
+        let expired = withExpiry.first { token in !tokens.contains { $0.id == token.id } }!
+        try await Task.sleep(for: .seconds(1))
+        try require(!expired.isActive(), "Short-lived card did not naturally expire")
+        try await press("fixture.reopen")
+        try await press("agent.tab.callers")
+        try await press("agent.caller.select." + caller.id)
+        let revokedID = "agent.token.status." + tokens[0].id
+        let expiredID = "agent.token.status." + expired.id
+        try await wait("inactive cards default collapsed") {
+            element("agent.tokens.inactive") != nil && element(revokedID) == nil && element(expiredID) == nil
+        }
+        try await press("agent.tokens.inactive")
+        try await wait("individual inactive status identifiers and values") {
+            element(revokedID)?.accessibilityValue() as? String == "已吊销" &&
+            element(expiredID)?.accessibilityValue() as? String == "已过期"
+        }
+        try await press("agent.tokens.inactive")
+        try await wait("inactive cards hidden after collapse") {
+            element(revokedID) == nil && element(expiredID) == nil
+        }
+        print("PASS: native inactive expansion preserves revoked/expired card status IDs and values; collapse hides both")
         try await press("agent.tab.overview")
         try await press("agent.service.requireToken")
         try await fill("agent.service.port", "0")

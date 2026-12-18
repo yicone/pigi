@@ -8,9 +8,9 @@ struct AgentSettingsPage: View {
 
     @ObservedObject private var service: AgentServiceSettings
     @StateObject private var tokenClipboard: AgentTokenClipboard
-    init(engine: LocalEngine = .shared, service: AgentServiceSettings = .shared,
+    init(engine: LocalEngine = .shared, service: AgentServiceSettings? = nil,
          tokenClipboard: AgentTokenClipboard? = nil) {
-        self.engine = engine; self.service = service
+        self.engine = engine; self.service = service ?? .shared
         _tokenClipboard = StateObject(wrappedValue: tokenClipboard ?? AgentTokenClipboard())
     }
     @State private var callers: [AgentCaller] = []
@@ -35,76 +35,58 @@ struct AgentSettingsPage: View {
     @State private var saving = false
     @State private var offset = 0
 
+    @State private var tab = "overview"
+    @State private var mailboxSearch = ""
+    @State private var mailboxFilter = "全部"
+    @State private var showReserved = false
+    @State private var batchValue: Bool?
+    @State private var batchAccounts: [AgentAccountAccess] = []
+    @State private var grantSearch = ""
+    @State private var authorizedOnly = true
+    @State private var creating = false
+    @State private var issuing = false
+
+    private var filteredAccounts: [AgentAccountAccess] {
+        accounts.filter { (mailboxSearch.isEmpty || $0.account.localizedCaseInsensitiveContains(mailboxSearch)) &&
+            (mailboxFilter == "全部" || $0.permissions[.read] == (mailboxFilter == "已开启")) }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                PageHeader(title: "Agent 权限与审计", note: "按邮箱限制本地服务与 MCP。发送邮件始终关闭。")
-                Text("默认允许读取与起草，整理默认关闭。起草和整理权限仅预留；当前服务只提供读取方法。Agent 无法删除邮箱、访问凭据或修改 OAuth client。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if accounts.isEmpty { Text("暂无邮箱").foregroundStyle(.secondary).accessibilityIdentifier("agent.emptyAccounts") }
-                ForEach(accounts) { item in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(item.account).font(.headline).textSelection(.enabled)
-                        HStack {
-                            permissionToggle("读取", .read, item)
-                            permissionToggle("起草", .draft, item)
-                            permissionToggle("整理", .organize, item)
-                        }
-                        .disabled(saving)
-                    }
+        VStack(alignment: .leading, spacing: 12) {
+            PageHeader(title: "Agent 权限与审计", note: "按邮箱限制本地服务与 MCP。发送邮件始终关闭。")
+            HStack {
+                ForEach([("overview", "概览"), ("mailboxes", "邮箱上限"), ("callers", "调用方"), ("audit", "审计")], id: \.0) { id, title in
+                    Button(title) { tab = id }.tint(tab == id ? .accentColor : .secondary)
+                        .accessibilityIdentifier("agent.tab.\(id)")
+                        .background(tab == id ? Color.accentColor.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .accessibilityValue(tab == id ? "已选择" : "")
                 }
-                Divider()
-                serviceSection
-                Divider()
-                callerSection
-                Divider()
-                HStack {
-                    Text("动作审计").font(.headline)
-                    Spacer()
-                    Button("刷新") { Task { await reload() } }.accessibilityIdentifier("agent.refresh")
-                }
-                Text("账号、目标与参数均为本机密钥摘要，不保存邮件内容、凭据、原始参数或错误详情。MCP 的工具调用日志仍单独记录传输结果。")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Picker("调用方筛选", selection: $auditCaller) {
-                        Text("全部调用方").tag("")
-                        Text("本机免密 v1").tag("local-uid-legacy")
-                        ForEach(callers) { Text($0.displayName).tag($0.id) }
-                    }.accessibilityIdentifier("agent.audit.callerFilter")
-                    Picker("结果筛选", selection: $auditResult) {
-                        Text("全部结果").tag("")
-                        ForEach(["allowed", "unauthorized", "permission_denied", "invalid_request", "method_not_found", "too_large", "timeout", "internal_error", "rate_limited", "audit_unavailable", "started"], id: \.self) { Text($0).tag($0) }
-                    }.accessibilityIdentifier("agent.audit.resultFilter")
-                }
-                if let failure { Text(failure).foregroundStyle(.red).font(.caption).accessibilityIdentifier("agent.failure") }
-                if actions.isEmpty { Text("暂无记录").foregroundStyle(.secondary).accessibilityIdentifier("agent.emptyAudit") }
-                ForEach(actions) { action in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(Date(timeIntervalSince1970: Double(action.ts) / 1000), style: .date)
-                            Text(Date(timeIntervalSince1970: Double(action.ts) / 1000), style: .time)
-                            Text(action.tool).monospaced()
-                            Spacer()
-                            Text(action.result).monospaced().accessibilityIdentifier("agent.audit.result.\(action.id)")
-                        }
-                        Text("caller_id: \(action.callerID ?? "—") · token_kid: \(action.tokenKid ?? "—")\ntransport: \(action.transport) · reason_code: \(action.reasonCode ?? "—")")
-                            .font(.caption2).monospaced().textSelection(.enabled)
-                        Text("账号：\(action.account ?? "全部 / 无")\n目标：\(action.target ?? "无")\n参数：\(action.argsHash)")
-                            .font(.caption2).monospaced().foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                        Divider()
-                    }
-                    .font(.caption)
-                }
-                HStack {
-                    Button("上一页") { offset = max(0, offset - 100); Task { await reload() } }
-                        .disabled(offset == 0).accessibilityIdentifier("agent.previous")
-                    Text("第 \(offset / 100 + 1) 页").font(.caption).accessibilityIdentifier("agent.page")
-                    Button("下一页") { offset += 100; Task { await reload() } }
-                        .disabled(actions.count < 100).accessibilityIdentifier("agent.next")
-                }
+            }.buttonStyle(.bordered)
+            if let failure { Text(failure).foregroundStyle(.red).font(.caption).accessibilityIdentifier("agent.failure") }
+            Divider()
+            switch tab {
+            case "mailboxes": mailboxTab
+            case "callers": callerSection
+            case "audit": auditTab
+            default: overviewTab
             }
-            .padding(32)
+        }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .confirmationDialog("\(batchValue == true ? "开启" : "关闭")筛选结果中 \(batchAccounts.count) 个邮箱的读取？", isPresented: Binding(get: { batchValue != nil }, set: { if !$0 { batchValue = nil } })) {
+            Button("确认") {
+                guard let value = batchValue else { return }
+                let items = batchAccounts
+                batchValue = nil
+                perform {
+                    for item in items {
+                        var permissions = item.permissions
+                        permissions[.read] = value
+                        try await engine.setAgentPermissions(account: item.account, permissions: permissions)
+                    }
+                }
+            }.accessibilityIdentifier("agent.mailbox.confirmBatch")
+            Button("取消", role: .cancel) { batchValue = nil }
+        } message: {
+            Text(batchValue == false ? "调用方将立即失去这些邮箱的访问。" : "调用方仍须拥有各自的邮箱授权。")
         }
         .onDisappear { tokenClipboard.clear(); plaintext = nil }
         .task { port = String(service.configuration.httpPort); await reload() }
@@ -161,80 +143,236 @@ struct AgentSettingsPage: View {
         }
     }
 
-    private var callerSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("调用方与访问卡").font(.headline)
+    private var overviewTab: some View {
+        VStack(alignment: .leading, spacing: 18) {
             HStack {
-                TextField("调用方名称", text: $callerName).accessibilityIdentifier("agent.caller.name")
-                Button("新建调用方") {
-                    let name = callerName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    perform {
-                        let caller = try await engine.createAgentCaller(displayName: name)
-                        selectedCaller = caller.id; callerName = ""
-                    }
-                }.disabled(callerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || callerName.utf8.count > 256)
-                    .accessibilityIdentifier("agent.caller.create")
+                Text("邮箱读取上限 \(accounts.filter { $0.permissions[.read] }.count)/\(accounts.count)")
+                Button("管理 →") { tab = "mailboxes" }
+                Spacer()
+                Text("调用方启用 \(callers.filter { $0.enabled }.count) · 活跃卡 \(activeCounts.values.reduce(0, +))")
+                Button("管理 →") { tab = "callers" }
             }
-            if callers.isEmpty { Text("暂无调用方").foregroundStyle(.secondary) }
-            ForEach(callers) { caller in
-                HStack {
+            if !service.configuration.requireLocalToken {
+                Label("免密 v1 已开启：同用户进程无需令牌即可读取当前受上限约束的已开启邮箱。", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).font(.callout)
+            }
+            serviceSection
+            Text("起草和整理权限仅预留；当前服务只提供读取方法。Agent 无法删除邮箱、访问凭据或修改 OAuth client。")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var mailboxTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TextField("搜索邮箱", text: $mailboxSearch).accessibilityIdentifier("agent.mailbox.search")
+                Picker("状态", selection: $mailboxFilter) {
+                    ForEach(["全部", "已开启", "已关闭"], id: \.self) { Text($0) }
+                }.frame(width: 150).accessibilityIdentifier("agent.mailbox.filter")
+                Menu("对筛选结果") {
+                    Button("开启读取") { batchAccounts = filteredAccounts; batchValue = true }
+                    Button("关闭读取") { batchAccounts = filteredAccounts; batchValue = false }
+                }.disabled(saving || filteredAccounts.isEmpty).accessibilityIdentifier("agent.mailbox.batch")
+            }
+            HStack { Text("邮箱"); Spacer(); Text("读取"); if showReserved { Text("起草"); Text("整理") } }.font(.caption).foregroundStyle(.secondary)
+            if filteredAccounts.isEmpty {
+                ContentUnavailableView("暂无匹配邮箱", systemImage: "envelope").accessibilityIdentifier("agent.emptyAccounts")
+            } else {
+                ScrollView { VStack(spacing: 0) { ForEach(filteredAccounts) { item in
+                    HStack {
+                        Text(item.account).lineLimit(1).textSelection(.enabled)
+                        Spacer()
+                        permissionToggle("读取", .read, item).labelsHidden()
+                        if showReserved {
+                            permissionToggle("起草", .draft, item).labelsHidden()
+                            permissionToggle("整理", .organize, item).labelsHidden()
+                        }
+                    }.frame(minHeight: 24).disabled(saving)
+                } } }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Toggle("显示预留能力（起草 / 整理，当前未生效）", isOn: $showReserved)
+                .accessibilityIdentifier("agent.mailbox.showReserved")
+        }
+    }
+
+    private var callerSection: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack {
+                ScrollView { VStack(spacing: 8) { ForEach(callers) { caller in
                     Button { selectedCaller = caller.id } label: {
-                        VStack(alignment: .leading) {
-                            Text(caller.displayName).font(.headline)
-                            Text(caller.id).font(.caption).monospaced()
+                        HStack {
+                            Circle().fill(caller.enabled ? .green : .secondary).frame(width: 6, height: 6)
+                            Text(caller.displayName).lineLimit(1)
+                            Spacer()
+                            Text("\(activeCounts[caller.id] ?? 0)").font(.caption)
                         }
-                    }.buttonStyle(.bordered).tint(selectedCaller == caller.id ? .accentColor : .secondary)
+                    }.buttonStyle(.plain).foregroundStyle(selectedCaller == caller.id ? Color.accentColor : Color.primary)
                         .accessibilityIdentifier("agent.caller.select.\(caller.id)")
-                    Text("活跃卡 \(activeCounts[caller.id] ?? 0)/2")
-                    Spacer()
-                    Toggle("启用", isOn: Binding(get: { caller.enabled }, set: { value in
-                        perform { try await engine.setAgentCallerEnabled(caller.id, enabled: value) }
-                    })).accessibilityIdentifier("agent.caller.enabled.\(caller.id)")
-                }
-            }
-            if let caller = callers.first(where: { $0.id == selectedCaller }) {
-                Text("\(caller.displayName) · 邮箱能力").font(.headline)
-                Text("以下授权受上方全局邮箱「读取」开关约束。read 不包含 codes；仅需验证码时只勾选 codes。发信永久关闭。")
-                    .font(.caption).foregroundStyle(.secondary)
-                ForEach(accounts) { account in
-                    HStack {
-                        Text(account.account).textSelection(.enabled)
-                        Spacer()
-                        grantToggle("读取邮件 (read)", account: account.account, codes: false)
-                        grantToggle("仅验证码 (codes)", account: account.account, codes: true)
-                    }
-                }
+                } } }.frame(maxHeight: .infinity)
                 HStack {
-                    Toggle("设置到期时间", isOn: $expiring).accessibilityIdentifier("agent.token.expiring")
-                    if expiring { DatePicker("到期", selection: $expiry, in: Date()..., displayedComponents: [.date, .hourAndMinute]) }
-                    Button("签发新卡（Token）") {
-                        let callerID = caller.id
-                        perform {
-                            plaintext = try await engine.issueAgentToken(callerID: callerID, expiresAt: expiring ? Int(expiry.timeIntervalSince1970 * 1000) : nil)
+                    Button("+") { creating = true }.accessibilityIdentifier("agent.caller.add")
+                        .popover(isPresented: $creating) {
+                            VStack {
+                                TextField("调用方名称", text: $callerName).accessibilityIdentifier("agent.caller.name")
+                                Button("新建调用方") {
+                                    let name = callerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    creating = false
+                                    perform {
+                                        let caller = try await engine.createAgentCaller(displayName: name)
+                                        selectedCaller = caller.id; callerName = ""
+                                    }
+                                }.disabled(callerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || callerName.utf8.count > 256)
+                                    .accessibilityIdentifier("agent.caller.create")
+                            }.padding().frame(width: 240)
                         }
-                    }.disabled(!caller.enabled || (activeCounts[caller.id] ?? 0) >= 2)
-                        .accessibilityIdentifier("agent.token.issue")
+                    Button("−") {
+                        let id = selectedCaller
+                        perform { try await engine.setAgentCallerEnabled(id, enabled: false) }
+                    }.disabled(!callers.contains { $0.id == selectedCaller && $0.enabled }).help("停用选中的调用方")
+                        .accessibilityIdentifier("agent.caller.disable")
+                    Spacer()
                 }
-                if (activeCounts[caller.id] ?? 0) >= 2 {
-                    Text("已有 2 张活跃卡，请先吊销旧卡再签发。").foregroundStyle(.secondary).accessibilityIdentifier("agent.token.limit")
-                }
-                ForEach(tokens) { token in
+            }.frame(width: 170)
+            Divider()
+            if let caller = callers.first(where: { $0.id == selectedCaller }) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("kid: \(token.id)").monospaced()
-                            Text("创建：\(timestamp(token.createdAt)) · 到期：\(token.expiresAt.map(timestamp) ?? "不过期")")
-                            Text(token.revokedAt != nil ? "已吊销" : token.isActive() ? "活跃" : "已过期")
-                                .accessibilityIdentifier("agent.token.status.\(token.id)")
-                        }.font(.caption).textSelection(.enabled)
+                        Text(caller.displayName).font(.headline)
                         Spacer()
-                        if token.isActive() {
-                            Button("吊销", role: .destructive) { revoking = token }
-                                .accessibilityIdentifier("agent.token.revoke.\(token.id)")
-                        }
+                        Toggle("启用", isOn: Binding(get: { caller.enabled }, set: { value in
+                            perform { try await engine.setAgentCallerEnabled(caller.id, enabled: value) }
+                        })).accessibilityIdentifier("agent.caller.enabled.\(caller.id)")
+                        Text("活跃卡 \(activeCounts[caller.id] ?? 0)/2").font(.caption)
                     }
+                    Text(caller.id).font(.caption).monospaced().textSelection(.enabled)
+                    HStack {
+                        TextField("搜索授权邮箱", text: $grantSearch).accessibilityIdentifier("agent.grant.search")
+                        Toggle("已授权", isOn: $authorizedOnly).accessibilityIdentifier("agent.grant.filter")
+                    }
+                    HStack { Text("邮箱授权"); Spacer(); Text("read"); Text("codes") }.font(.caption)
+                    ScrollView { VStack(spacing: 0) { ForEach(accounts.filter { account in
+                        (grantSearch.isEmpty || account.account.localizedCaseInsensitiveContains(grantSearch)) &&
+                        (!authorizedOnly || !grants.contains { $0.canRead || $0.canCodes } || grants.contains { $0.account == account.account && ($0.canRead || $0.canCodes) })
+                    }) { account in
+                        HStack {
+                            Text(account.account).lineLimit(1)
+                            Spacer()
+                            if !account.permissions[.read] {
+                                Text("⚠ 上限关闭").font(.caption2).foregroundStyle(.orange).help("全局读取关闭时此授权不生效")
+                            }
+                            grantToggle("read", account: account.account, codes: false).labelsHidden()
+                            grantToggle("codes", account: account.account, codes: true).labelsHidden()
+                        }.frame(minHeight: 24)
+                    } } }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    HStack {
+                        Text("访问卡").font(.headline)
+                        Spacer()
+                        Button("签发新卡…") { issuing = true }
+                            .disabled(!caller.enabled || (activeCounts[caller.id] ?? 0) >= 2).accessibilityIdentifier("agent.token.issue")
+                    }
+                    if (activeCounts[caller.id] ?? 0) >= 2 {
+                        Text("已有 2 张活跃卡，请先吊销旧卡再签发。").font(.caption).accessibilityIdentifier("agent.token.limit")
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading) {
+                            ForEach(tokens.filter { $0.isActive() }) { token in tokenRow(token) }
+                            DisclosureGroup("已失效 \(tokens.filter { !$0.isActive() }.count) 张") {
+                                ForEach(tokens.filter { !$0.isActive() }) { token in tokenRow(token) }
+                            }.accessibilityIdentifier("agent.tokens.inactive")
+                        }
+                    }.frame(maxHeight: 100)
                 }
-            }
+                .sheet(isPresented: $issuing) {
+                    VStack(spacing: 16) {
+                        Text("签发访问卡").font(.headline)
+                        Toggle("设置到期时间", isOn: $expiring).accessibilityIdentifier("agent.token.expiring")
+                        if expiring { DatePicker("到期", selection: $expiry, in: Date()..., displayedComponents: [.date, .hourAndMinute]) }
+                        HStack {
+                            Button("取消") { issuing = false }
+                            Button("签发") {
+                                let id = caller.id
+                                issuing = false
+                                perform { plaintext = try await engine.issueAgentToken(callerID: id, expiresAt: expiring ? Int(expiry.timeIntervalSince1970 * 1000) : nil) }
+                            }.accessibilityIdentifier("agent.token.confirmIssue")
+                        }
+                    }.padding(24).frame(width: 380)
+                }
+            } else { ContentUnavailableView("暂无调用方", systemImage: "person.crop.circle") }
         }.disabled(saving)
+        .onChange(of: selectedCaller) { _, _ in authorizedOnly = true; grantSearch = "" }
+    }
+
+    private func tokenRow(_ token: AgentToken) -> some View {
+        HStack {
+            Text(token.id).monospaced().textSelection(.enabled)
+            Text("创建 \(cardTimestamp(token.createdAt)) · 到期 \(token.expiresAt.map(cardTimestamp) ?? "不过期")")
+                .lineLimit(1).minimumScaleFactor(0.8).help("创建：\(timestamp(token.createdAt)) · 到期：\(token.expiresAt.map(timestamp) ?? "不过期")")
+            Text(token.revokedAt != nil ? "已吊销" : token.isActive() ? "活跃" : "已过期").accessibilityIdentifier("agent.token.status.\(token.id)")
+            if token.isActive() {
+                Button("吊销", role: .destructive) { revoking = token }.accessibilityIdentifier("agent.token.revoke.\(token.id)")
+            }
+        }.font(.caption2)
+    }
+
+    private var auditTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Picker("调用方", selection: $auditCaller) {
+                    Text("全部调用方").tag("")
+                    Text("免密 v1").tag("local-uid-legacy")
+                    ForEach(callers) { Text($0.displayName).tag($0.id) }
+                }.accessibilityIdentifier("agent.audit.callerFilter")
+                Picker("结果", selection: $auditResult) {
+                    Text("全部结果").tag("")
+                    ForEach(["allowed", "unauthorized", "permission_denied", "invalid_request", "method_not_found", "too_large", "timeout", "internal_error", "rate_limited", "audit_unavailable", "started"], id: \.self) { Text($0).tag($0) }
+                }.accessibilityIdentifier("agent.audit.resultFilter")
+                Button("刷新") { Task { await reload() } }.accessibilityIdentifier("agent.refresh")
+            }
+            Text("仅记录本机密钥摘要，不保存邮件内容、凭据、原始参数或错误详情。")
+                .font(.caption).foregroundStyle(.secondary).help("账号、目标与参数均为本机密钥摘要；MCP 工具调用日志单独记录传输结果。")
+            if actions.isEmpty { ContentUnavailableView("暂无记录", systemImage: "list.bullet").accessibilityIdentifier("agent.emptyAudit") }
+            ScrollView { VStack(spacing: 0) { ForEach(actions) { action in
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("id: \(action.id) · ts: \(action.ts) · caller_id: \(action.callerID ?? "—") · token_kid: \(action.tokenKid ?? "—")")
+                        Text("tool: \(action.tool) · transport: \(action.transport) · result: \(action.result) · reason_code: \(action.reasonCode ?? "—")")
+                        hashRow("账号", action.account ?? "全部 / 无")
+                        hashRow("目标", action.target ?? "无")
+                        hashRow("参数", action.argsHash)
+                    }.font(.caption2).textSelection(.enabled)
+                } label: {
+                    HStack {
+                        Text(timestamp(action.ts))
+                        Text(action.callerID == "local-uid-legacy" ? "免密 v1" : callers.first { $0.id == action.callerID }?.displayName ?? String((action.callerID ?? "—").prefix(8))).lineLimit(1)
+                        Text(action.tool).monospaced().lineLimit(1)
+                        Spacer()
+                        Text(action.transport)
+                        Circle().fill(action.result == "allowed" ? .green : ["unauthorized", "permission_denied", "invalid_request", "rate_limited"].contains(action.result) ? .orange : .red)
+                            .frame(width: 8, height: 8).accessibilityLabel(action.result).accessibilityIdentifier("agent.audit.result.\(action.id)")
+                    }.font(.caption).frame(height: 20)
+                }.accessibilityIdentifier("agent.audit.row.\(action.id)")
+            } } }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack {
+                Button("上一页") { offset = max(0, offset - 100); Task { await reload() } }.disabled(offset == 0).accessibilityIdentifier("agent.previous")
+                Spacer()
+                Text("第 \(offset / 100 + 1) 页").accessibilityIdentifier("agent.page")
+                Spacer()
+                Button("下一页") { offset += 100; Task { await reload() } }.disabled(actions.count < 100).accessibilityIdentifier("agent.next")
+            }
+        }
+    }
+
+    private func hashRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text("\(title)：\(value.count > 16 ? String(value.prefix(6)) + "…" + String(value.suffix(6)) : value)").monospaced().help(value)
+            Text(value).font(.caption2).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            Button("复制完整摘要") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
+        }
+    }
+
+    private func cardTimestamp(_ value: Int) -> String {
+        Date(timeIntervalSince1970: Double(value) / 1000).formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour().minute())
     }
 
     private func timestamp(_ value: Int) -> String {

@@ -331,12 +331,56 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try await wait("load recovered") { element("agent.failure") == nil && element("agent.audit.result.206") != nil }
         print("PASS: load error is visible and refresh recovers")
 
+        try await engine.seedMany(18)
+        try await press("fixture.reopen")
         try await press("agent.tab.callers")
         try await press("agent.caller.add")
         try await fill("agent.caller.name", "Synthetic caller")
         try await press("agent.caller.create")
         try await wait("caller created") { element("agent.token.issue") != nil }
         let caller = try await engine.agentCallers().first!
+        func filterOn() -> Bool {
+            (element("agent.grant.filter")?.accessibilityValue() as? NSNumber)?.boolValue == true
+        }
+        func row(_ account: String = "fixture@example.invalid") -> Bool {
+            element("agent.grant.read." + account) != nil
+        }
+        try await wait("zero grants defaults to all") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.grant.filter")
+        try await wait("manual authorized excludes zero grants") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await press("agent.grant.filter")
+        try await wait("codes-only is authorized") { filterOn() && row() && !row("fixture-1@example.invalid") }
+        try await fill("agent.grant.search", "NO-MATCH")
+        try await wait("search intersects authorized") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        try await wait("search intersects all") { !filterOn() && !row() }
+        try await fill("agent.grant.search", "FIXTURE")
+        try await wait("case-insensitive search") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.grant.filter")
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await wait("last grant removed preserves strict filter") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        try await fill("agent.grant.search", "")
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await press("agent.caller.add")
+        try await fill("agent.caller.name", "Zero grants")
+        try await press("agent.caller.create")
+        let zero = try await engine.agentCallers().first { $0.id != caller.id }!
+        try await wait("new zero caller selects all") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.caller.select." + caller.id)
+        try await wait("codes-only caller selects authorized") { filterOn() && row() && !row("fixture-1@example.invalid") }
+        try await press("agent.caller.select." + zero.id)
+        try await wait("switch to zero selects all") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.grant.filter")
+        try await wait("zero manual authorized remains empty") { filterOn() && !row() }
+        try await press("agent.caller.select." + caller.id)
+        try await wait("return to codes-only") { filterOn() && row() && !row("fixture-1@example.invalid") }
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await wait("remove codes-only grant") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        print("PASS: AX zero-grant defaults/manual filtering, caller switching, codes-only, last-grant removal and search/filter intersection")
         try await press("agent.caller.disable")
         try await wait("caller disabled") { element("agent.token.issue")?.isAccessibilityEnabled() == false }
         try await press("agent.caller.enabled." + caller.id)

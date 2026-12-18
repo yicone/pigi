@@ -248,12 +248,13 @@ struct AgentSettingsPage: View {
                     Text(caller.id).font(.caption).monospaced().textSelection(.enabled)
                     HStack {
                         TextField("搜索授权邮箱", text: $grantSearch).accessibilityIdentifier("agent.grant.search")
-                        Toggle("已授权", isOn: $authorizedOnly).accessibilityIdentifier("agent.grant.filter")
+                        Toggle(authorizedOnly ? "已授权" : "全部", isOn: $authorizedOnly)
+                            .disabled(loadedCaller != selectedCaller).accessibilityIdentifier("agent.grant.filter")
                     }
                     HStack { Text("邮箱授权"); Spacer(); Text("read"); Text("codes") }.font(.caption)
                     ScrollView { VStack(spacing: 0) { ForEach(accounts.filter { account in
                         (grantSearch.isEmpty || account.account.localizedCaseInsensitiveContains(grantSearch)) &&
-                        (!authorizedOnly || !grants.contains { $0.canRead || $0.canCodes } || grants.contains { $0.account == account.account && ($0.canRead || $0.canCodes) })
+                        (!authorizedOnly || grants.contains { $0.account == account.account && ($0.canRead || $0.canCodes) })
                     }) { account in
                         HStack {
                             Text(account.account).lineLimit(1)
@@ -300,7 +301,7 @@ struct AgentSettingsPage: View {
                 }
             } else { ContentUnavailableView("暂无调用方", systemImage: "person.crop.circle") }
         }.disabled(saving)
-        .onChange(of: selectedCaller) { _, _ in authorizedOnly = true; grantSearch = "" }
+        .onChange(of: selectedCaller) { _, _ in grantSearch = "" }
     }
 
     private func tokenRow(_ token: AgentToken) -> some View {
@@ -408,6 +409,10 @@ struct AgentSettingsPage: View {
             let nextGrants = try await engine.agentCallerGrants(callerID: id)
             let nextTokens = try await engine.agentTokens(callerID: id)
             guard id == selectedCaller else { return }
+            // Initialize once per selection, after loading; later saves preserve the user's filter.
+            if loadedCaller != id {
+                authorizedOnly = nextGrants.contains { $0.canRead || $0.canCodes }
+            }
             grants = nextGrants; tokens = nextTokens; loadedCaller = id
         } catch { failure = "调用方加载失败，请重试。" }
     }

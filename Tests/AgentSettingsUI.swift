@@ -47,6 +47,13 @@ private extension LocalEngine {
         }
     }
 
+    func seedMany(_ count: Int) throws {
+        let s = try db()
+        for index in 1..<count {
+            try s.run("INSERT OR IGNORE INTO accounts(email,kind) VALUES('fixture-\(index)@example.invalid','imap')")
+        }
+    }
+
     func closeSettingsFixture() { store = nil }
 }
 
@@ -92,7 +99,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
 
     init(path: String) {
         self.path = path
-        window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1060, height: 800),
+        window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 780, height: 656),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
         window.title = "Pigi Agent Settings — SYNTHETIC ONLY"
@@ -108,15 +115,15 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
     }
 
     func rebuild() {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1060, height: 800))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 780, height: 656))
         host = NSHostingView(rootView: AgentSettingsPage(engine: engine, service: AgentServiceSettings(defaults: UserDefaults(suiteName: "pigi.synthetic.settings.ui")!, engine: engine, socketURL: URL(fileURLWithPath: path + ".sock")), tokenClipboard: AgentTokenClipboard(pasteboard: clipboard)))
-        host.frame = NSRect(x: 0, y: 0, width: 1060, height: 744)
+        host.frame = NSRect(x: 180, y: 0, width: 600, height: 600)
         host.autoresizingMask = [.width, .height]
         container.addSubview(host)
         let toolbar = NSStackView()
         toolbar.orientation = .horizontal
         toolbar.spacing = 8
-        toolbar.frame = NSRect(x: 12, y: 750, width: 1036, height: 40)
+        toolbar.frame = NSRect(x: 12, y: 606, width: 756, height: 40)
         toolbar.autoresizingMask = [.width, .minYMargin]
         for (id, title) in [("seed", "合成数据"), ("empty", "空数据"), ("saveFailure", "保存失败"),
                             ("loadFailure", "加载失败"), ("recover", "恢复"), ("append", "追加审计"), ("reopen", "关闭重开")] {
@@ -166,7 +173,7 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
             return nil
         }
         if let found = walk(window, depth: 0) { return found }
-        for sheet in window.sheets {
+        for sheet in window.sheets + (window.childWindows ?? []) + NSApp.windows.filter({ $0 !== window && $0.isVisible }) {
             if let found = walk(sheet, depth: 0) { return found }
         }
         return nil
@@ -222,6 +229,31 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         (element("agent.page")?.accessibilityValue() as? String) == "第 \(value) 页"
     }
 
+    func captureScenarios() async throws {
+        for count in [18, 30] {
+            try await engine.seedMany(count)
+            rebuild()
+            for mode in ["light", "dark"] {
+                window.appearance = NSAppearance(named: mode == "light" ? .aqua : .darkAqua)
+                for tab in ["overview", "mailboxes", "callers", "audit"] {
+                    try await press("agent.tab." + tab)
+                    try await Task.sleep(for: .milliseconds(200))
+                    host.layoutSubtreeIfNeeded()
+                    try require(host.bounds.height == 600, "Page grew outside fixed viewport")
+                    if count == 18 {
+                        let capture = Process()
+                        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                        capture.arguments = ["-x", "-o", "-l\(window.windowNumber)", "/tmp/acm1190-\(mode)-\(tab).png"]
+                        try capture.run()
+                        capture.waitUntilExit()
+                        try require(capture.terminationStatus == 0, "Synthetic window capture failed")
+                    }
+                }
+            }
+        }
+        print("PASS: 18/30 synthetic mailbox viewports and light/dark captures")
+    }
+
     func test() async throws {
         // Only the OS pasteboard resource is isolated; copy/expiry/cleanup are production code.
         let policy = AgentTokenClipboard(pasteboard: clipboard)
@@ -236,19 +268,29 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try require(clipboard.string(forType: .string) == nil, "Production 30-second expiry failed")
         print("PASS: production clipboard policy expires secrets and preserves newer clipboard values")
 
+        try await press("agent.tab.mailboxes")
+        try await press("agent.mailbox.showReserved")
         try await wait("initial page") { checked("read") == true && checked("draft") == true && checked("organize") == false }
         try await press("agent.read.fixture@example.invalid")
         try await wait("read saved") { checked("read") == false }
+        let beforeVisibility = try await engine.agentPermissions(account: "fixture@example.invalid")
+        try await press("agent.mailbox.showReserved")
+        try require(element("agent.draft.fixture@example.invalid") == nil, "Reserved columns remained visible")
+        try require(try await engine.agentPermissions(account: "fixture@example.invalid") == beforeVisibility, "Visibility changed permissions")
+        try await press("agent.mailbox.showReserved")
         try await press("agent.draft.fixture@example.invalid")
         try await wait("draft saved") { checked("draft") == false }
         try await press("agent.organize.fixture@example.invalid")
         try await wait("organize saved") { checked("organize") == true }
         try await press("fixture.reopen")
+        try await press("agent.tab.mailboxes")
+        try await press("agent.mailbox.showReserved")
         try await wait("persistent controls after reopen") { checked("read") == false && checked("draft") == false && checked("organize") == true }
         let persisted = try await engine.agentPermissions(account: "fixture@example.invalid")
         try require(persisted == .init(read: false, draft: false, organize: true), "Persistence mismatch")
         print("PASS: real permission controls save all three bits; new view/engine reopens persisted file")
 
+        try await press("agent.tab.audit")
         try await wait("audit page 1") { page(1) && element("agent.audit.result.205") != nil }
         try await press("agent.next")
         try await wait("audit page 2") { page(2) && element("agent.audit.result.105") != nil && element("agent.audit.result.205") == nil }
@@ -266,15 +308,21 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try await wait("fresh audit row") { element("agent.audit.result.206") != nil }
         print("PASS: native audit refresh and forward/back pagination, including disabled boundaries")
 
+        try await press("agent.tab.mailboxes")
         try await press("fixture.saveFailure")
         try await press("agent.read.fixture@example.invalid")
         try await wait("save failure message") { element("agent.failure") != nil }
         try require(checked("read") == false, "Failed save changed control")
+        for tab in ["overview", "callers", "audit", "mailboxes"] {
+            try await press("agent.tab." + tab)
+            try require(element("agent.failure") != nil, "Tab switch lost error banner")
+        }
         try await press("fixture.recover")
         try await press("agent.read.fixture@example.invalid")
         try await wait("save recovered") { checked("read") == true && element("agent.failure") == nil }
         print("PASS: save error is visible, prior value retained, retry recovers")
 
+        try await press("agent.tab.audit")
         try await press("fixture.loadFailure")
         try await press("agent.refresh")
         try await wait("load failure message") { element("agent.failure") != nil }
@@ -283,11 +331,57 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try await wait("load recovered") { element("agent.failure") == nil && element("agent.audit.result.206") != nil }
         print("PASS: load error is visible and refresh recovers")
 
+        try await engine.seedMany(18)
+        try await press("fixture.reopen")
+        try await press("agent.tab.callers")
+        try await press("agent.caller.add")
         try await fill("agent.caller.name", "Synthetic caller")
         try await press("agent.caller.create")
         try await wait("caller created") { element("agent.token.issue") != nil }
         let caller = try await engine.agentCallers().first!
-        try await press("agent.caller.enabled." + caller.id)
+        func filterOn() -> Bool {
+            (element("agent.grant.filter")?.accessibilityValue() as? NSNumber)?.boolValue == true
+        }
+        func row(_ account: String = "fixture@example.invalid") -> Bool {
+            element("agent.grant.read." + account) != nil
+        }
+        try await wait("zero grants defaults to all") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.grant.filter")
+        try await wait("manual authorized excludes zero grants") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await press("agent.grant.filter")
+        try await wait("codes-only is authorized") { filterOn() && row() && !row("fixture-1@example.invalid") }
+        try await fill("agent.grant.search", "NO-MATCH")
+        try await wait("search intersects authorized") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        try await wait("search intersects all") { !filterOn() && !row() }
+        try await fill("agent.grant.search", "FIXTURE")
+        try await wait("case-insensitive search") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.grant.filter")
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await wait("last grant removed preserves strict filter") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        try await fill("agent.grant.search", "")
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await press("agent.caller.add")
+        try await fill("agent.caller.name", "Zero grants")
+        try await press("agent.caller.create")
+        let zero = try await engine.agentCallers().first { $0.id != caller.id }!
+        try await wait("new zero caller selects all") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.caller.select." + caller.id)
+        try await wait("codes-only caller selects authorized") { filterOn() && row() && !row("fixture-1@example.invalid") }
+        try await press("agent.caller.select." + zero.id)
+        try await wait("switch to zero selects all") { !filterOn() && row() && row("fixture-1@example.invalid") }
+        try await press("agent.grant.filter")
+        try await wait("zero manual authorized remains empty") { filterOn() && !row() }
+        try await press("agent.caller.select." + caller.id)
+        try await wait("return to codes-only") { filterOn() && row() && !row("fixture-1@example.invalid") }
+        try await press("agent.grant.codes.fixture@example.invalid")
+        try await wait("remove codes-only grant") { filterOn() && !row() }
+        try await press("agent.grant.filter")
+        print("PASS: AX zero-grant defaults/manual filtering, caller switching, codes-only, last-grant removal and search/filter intersection")
+        try await press("agent.caller.disable")
         try await wait("caller disabled") { element("agent.token.issue")?.isAccessibilityEnabled() == false }
         try await press("agent.caller.enabled." + caller.id)
         try await wait("caller enabled") { element("agent.token.issue")?.isAccessibilityEnabled() == true }
@@ -296,8 +390,9 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         let grants = try await engine.agentCallerGrants(callerID: caller.id)
         try require(grants.first?.canCodes == true && grants.first?.canRead == true, "Caller grants did not save")
         for index in 0..<2 {
-            if index == 1 { try await press("agent.token.expiring") }
             try await press("agent.token.issue")
+            if index == 1 { try await press("agent.token.expiring") }
+            try await press("agent.token.confirmIssue")
             try await wait("one-time token sheet") { element("agent.token.once") != nil }
             try await press("agent.token.copy")
             let copied = clipboard.string(forType: .string) ?? ""
@@ -312,8 +407,35 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try await press("agent.token.revoke." + tokens[0].id)
         try await press("agent.token.confirmRevoke")
         try await wait("revocation permits rotation") { element("agent.token.issue")?.isAccessibilityEnabled() == true && element("agent.token.limit") == nil }
+        try require(element("agent.token.status." + tokens[0].id) == nil, "Inactive card must start collapsed")
         let revoked = try await engine.agentTokens(callerID: caller.id)
         try require(revoked.first?.revokedAt != nil, "Revocation did not persist")
+        // Synthetic setup only: issue a short-lived card, then let wall-clock expiry occur.
+        _ = try await engine.issueAgentToken(callerID: caller.id,
+                                             expiresAt: Int(Date().timeIntervalSince1970 * 1000) + 500)
+        let withExpiry = try await engine.agentTokens(callerID: caller.id)
+        let expired = withExpiry.first { token in !tokens.contains { $0.id == token.id } }!
+        try await Task.sleep(for: .seconds(1))
+        try require(!expired.isActive(), "Short-lived card did not naturally expire")
+        try await press("fixture.reopen")
+        try await press("agent.tab.callers")
+        try await press("agent.caller.select." + caller.id)
+        let revokedID = "agent.token.status." + tokens[0].id
+        let expiredID = "agent.token.status." + expired.id
+        try await wait("inactive cards default collapsed") {
+            element("agent.tokens.inactive") != nil && element(revokedID) == nil && element(expiredID) == nil
+        }
+        try await press("agent.tokens.inactive")
+        try await wait("individual inactive status identifiers and values") {
+            element(revokedID)?.accessibilityValue() as? String == "已吊销" &&
+            element(expiredID)?.accessibilityValue() as? String == "已过期"
+        }
+        try await press("agent.tokens.inactive")
+        try await wait("inactive cards hidden after collapse") {
+            element(revokedID) == nil && element(expiredID) == nil
+        }
+        print("PASS: native inactive expansion preserves revoked/expired card status IDs and values; collapse hides both")
+        try await press("agent.tab.overview")
         try await press("agent.service.requireToken")
         try await fill("agent.service.port", "0")
         try await press("agent.service.savePort")
@@ -322,17 +444,23 @@ private final class FixtureHost: NSObject, NSWindowDelegate {
         try await press("agent.service.savePort")
         try await wait("valid port clears error") { element("agent.failure") == nil }
         try await press("fixture.reopen")
+        try await press("agent.tab.callers")
         try await wait("caller state reopened") { element("agent.token.issue") != nil }
         let after = try await engine.agentCallerGrants(callerID: caller.id)
         try require(after.first?.canCodes == true && after.first?.canRead == true, "Caller grants lost after reopen")
         print("PASS: native caller create/disable, per-mailbox grants, one-time issuance/dismissal, two-card cap, confirmed revocation, gate/port controls and persisted reopen")
 
         try await press("fixture.empty")
-        try await wait("empty accounts and audit") { element("agent.emptyAccounts") != nil && element("agent.emptyAudit") != nil }
+        try await press("agent.tab.mailboxes")
+        try await wait("empty accounts") { element("agent.emptyAccounts") != nil }
+        try await press("agent.tab.audit")
+        try await wait("empty audit") { element("agent.emptyAudit") != nil }
         try require(element("agent.next")?.isAccessibilityEnabled() == false, "Empty audit must disable next")
         try await press("fixture.seed")
-        try await wait("empty state recovered") { checked("read") == true && element("agent.emptyAccounts") == nil && element("agent.emptyAudit") == nil }
+        try await press("agent.tab.mailboxes")
+        try await wait("empty state recovered") { checked("read") == true && element("agent.emptyAccounts") == nil }
         print("PASS: empty accounts/audit and restoration through native controls")
+        try await captureScenarios()
     }
 }
 
@@ -399,6 +527,7 @@ struct AgentSettingsUI {
     }
 
     static func main() {
+        setbuf(stdout, nil)
         do {
             guard CommandLine.arguments.count == 3, ["--test", "--manual", "--peer-smoke", "--peer-server"].contains(CommandLine.arguments[2]) else {
                 throw FixtureError.failed("Use Tests/agent-settings-ui.sh [--test|--manual|--peer-smoke|--peer-server]")

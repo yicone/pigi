@@ -388,9 +388,17 @@ class TokenTransportTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assertEqual(result.stderr, b'')
                     self.assertNotIn(TOKEN.encode(), result.stdout)
-                    self.assertEqual(len(requests), 1)
-                    self.assertEqual(requests[0][2]['params']['account'], 'fixture@example.test')
                     self.assertEqual(requests[0][1]['Authorization'], 'Bearer ' + TOKEN)
+                    if profile == 'billing':
+                        self.assertEqual(len(requests), 1)
+                        self.assertEqual(requests[0][2]['params']['account'], 'fixture@example.test')
+                    else:
+                        # v2 full accounts enumerates Token grants; it must not
+                        # pin the leftover oneshot-full.json account.
+                        self.assertGreaterEqual(len(requests), 1)
+                        self.assertEqual(requests[0][2]['method'], 'accounts')
+                        self.assertNotIn('account', requests[0][2].get('params') or {})
+                        self.assertNotIn('fixture@example.test', json.dumps(requests[0][2]))
 
     def test_launcher_preserves_malformed_environment_and_exit_two(self):
         with http_fixture() as (endpoint, requests):

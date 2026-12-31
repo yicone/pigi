@@ -2,7 +2,8 @@
 # Fail-closed check that a Mach-O binary contains both arm64 and x86_64.
 # Uses `lipo -archs` because some toolchains reject
 # `lipo <file> -verify_arch arm64 x86_64` even when both slices are present.
-# Accept only a single line whose entire payload is those two arch names.
+# Compare the raw captured bytes; do not load stdout into a shell string,
+# because command substitution drops NUL and can hide illegal output.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -29,30 +30,32 @@ else
   fail "lipo not found: $LIPO_BIN"
 fi
 
-ARCHS_RAW=""
+RAW_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pigi-universal-arches.XXXXXX")" || fail "could not create temp dir"
+trap 'rm -rf "$RAW_DIR"' EXIT
+RAW="$RAW_DIR/archs.raw"
+
 STATUS=0
-ARCHS_RAW="$("$LIPO_BIN" -archs "$BIN")" || STATUS=$?
+"$LIPO_BIN" -archs "$BIN" >"$RAW" || STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
   fail "lipo -archs exited $STATUS for $BIN"
 fi
 
-[ -n "$ARCHS_RAW" ] || fail "lipo -archs produced empty output for $BIN"
+if [ ! -s "$RAW" ]; then
+  fail "lipo -archs produced empty output for $BIN"
+fi
 
-# Command substitution strips trailing newlines only. Any remaining newline
-# means extra diagnostic text and must fail closed.
-case "$ARCHS_RAW" in
-  *$'\n'*)
-    fail "lipo -archs produced invalid output: $ARCHS_RAW"
-    ;;
-esac
+# Exact allowed payloads, including the trailing LF emitted by lipo -archs.
+printf 'arm64 x86_64' >"$RAW_DIR/allow-arm64-first"
+printf 'x86_64 arm64' >"$RAW_DIR/allow-x86-first"
+printf 'arm64 x86_64\n' >"$RAW_DIR/allow-arm64-first-lf"
+printf 'x86_64 arm64\n' >"$RAW_DIR/allow-x86-first-lf"
 
-# Complete output grammar: exactly the two required arch names, either order,
-# separated by a single space. Unknown words such as ERROR or bogus fail even
-# when both required names are also present.
-case "$ARCHS_RAW" in
-  "arm64 x86_64"|"x86_64 arm64")
-    ;;
-  *)
-    fail "lipo -archs produced invalid output: $ARCHS_RAW"
-    ;;
-esac
+if cmp -s "$RAW" "$RAW_DIR/allow-arm64-first" \
+  || cmp -s "$RAW" "$RAW_DIR/allow-x86-first" \
+  || cmp -s "$RAW" "$RAW_DIR/allow-arm64-first-lf" \
+  || cmp -s "$RAW" "$RAW_DIR/allow-x86-first-lf"; then
+  exit 0
+fi
+
+RAW_HEX="$(od -An -tx1 "$RAW" | tr -d ' \n')"
+fail "lipo -archs produced invalid output (hex: $RAW_HEX)"

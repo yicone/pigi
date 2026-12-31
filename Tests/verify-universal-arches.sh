@@ -94,7 +94,21 @@ cat > "$WORKDIR/mock/lipo-multiline-diagnostic" <<'EOF'
 printf '%s\n' 'arm64 x86_64' 'not valid'
 exit 0
 EOF
+# Real NUL bytes: after an arch name, inside an arch name, and at end of output.
+printf '#!/bin/bash\nprintf %%b %s\n' "'arm64\\000 x86_64'" > "$WORKDIR/mock/lipo-nul-between"
+printf '#!/bin/bash\nprintf %%b %s\n' "'ar\\000m64 x86_64'" > "$WORKDIR/mock/lipo-nul-inside"
+printf '#!/bin/bash\nprintf %%b %s\n' "'arm64 x86_64\\000'" > "$WORKDIR/mock/lipo-nul-suffix"
 chmod +x "$WORKDIR/mock/"*
+
+assert_mock_hex() {
+  local mock="$1" expected_hex="$2" label="$3"
+  local actual_hex
+  "$mock" > "$WORKDIR/emitted.raw"
+  actual_hex="$(od -An -tx1 "$WORKDIR/emitted.raw" | tr -d ' \n')"
+  if [ "$actual_hex" != "$expected_hex" ]; then
+    fail "$label mock emitted $actual_hex, expected $expected_hex"
+  fi
+}
 
 expect_fail "lipo tool failure" env PIGI_LIPO="$WORKDIR/mock/lipo-fail" bash "$VERIFY" "$WORKDIR/universal"
 expect_fail "empty lipo output" env PIGI_LIPO="$WORKDIR/mock/lipo-empty" bash "$VERIFY" "$WORKDIR/universal"
@@ -106,6 +120,12 @@ expect_ok "mock reversed dual-arch output" env PIGI_LIPO="$WORKDIR/mock/lipo-ok-
 expect_fail "ERROR mixed with both arches" env PIGI_LIPO="$WORKDIR/mock/lipo-error-plus-arches" bash "$VERIFY" "$WORKDIR/universal"
 expect_fail "bogus mixed with both arches" env PIGI_LIPO="$WORKDIR/mock/lipo-bogus-plus-arches" bash "$VERIFY" "$WORKDIR/universal"
 expect_fail "multiline diagnostic after both arches" env PIGI_LIPO="$WORKDIR/mock/lipo-multiline-diagnostic" bash "$VERIFY" "$WORKDIR/universal"
+assert_mock_hex "$WORKDIR/mock/lipo-nul-between" "61726d363400207838365f3634" "NUL after arch"
+assert_mock_hex "$WORKDIR/mock/lipo-nul-inside" "6172006d3634207838365f3634" "NUL inside arch"
+assert_mock_hex "$WORKDIR/mock/lipo-nul-suffix" "61726d3634207838365f363400" "NUL at end"
+expect_fail "NUL after arch name" env PIGI_LIPO="$WORKDIR/mock/lipo-nul-between" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "NUL inside arch name" env PIGI_LIPO="$WORKDIR/mock/lipo-nul-inside" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "NUL at end of output" env PIGI_LIPO="$WORKDIR/mock/lipo-nul-suffix" bash "$VERIFY" "$WORKDIR/universal"
 expect_fail "missing lipo binary" env PIGI_LIPO="$WORKDIR/mock/no-such-lipo" bash "$VERIFY" "$WORKDIR/universal"
 
 echo "verify-universal-arches regression passed"

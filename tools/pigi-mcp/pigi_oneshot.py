@@ -59,7 +59,7 @@ try:
 
     from audit import DEFAULT_AUDIT
     from pigi_mcp import PROTOCOL_VERSION, TRUST_NOTICE
-    from transport import ConfigurationError, SocketClient, DEFAULT_SOCKET
+    from transport import ConfigurationError, SocketClient, DEFAULT_SOCKET, load_token
 except ImportError:
     sys.stdout.write(CONFIG_ERROR_JSON)
     sys.exit(6)
@@ -164,6 +164,9 @@ class Context:
         self.home = PINNED_HOME if home is None else home
         self.now_ms = now_ms or (lambda: time.time_ns() // 1_000_000)
         self.profile = PROFILE_BILLING if profile is None else profile
+        self.token_mode = False
+        self.granted_accounts = None
+        self.requested_account = None
 
 
 class UpstreamError(Exception):
@@ -179,10 +182,11 @@ def mcp_session(ctx, calls, enable_codes=False):
     UpstreamError only when the session itself is unusable.
     """
     script = Path(__file__).resolve().with_name("pigi_mcp.py")
-    command = [ctx.python, "-B", "-E", "-S", "-X", "utf8", str(script),
-               "--account", ctx.account,
-               "--socket", str(ctx.socket_path),
-               "--audit-db", str(ctx.audit_db)]
+    command = [ctx.python, "-B", "-E", "-S", "-X", "utf8", str(script)]
+    if ctx.account is not None:
+        command.extend(["--account", ctx.account])
+    command.extend(["--socket", str(ctx.socket_path),
+                    "--audit-db", str(ctx.audit_db)])
     for option, value in (("--token-file", ctx.token_file), ("--endpoint", ctx.endpoint)):
         if value is not None:
             command.extend([option, value])
@@ -568,10 +572,19 @@ def run_main(argv):
         # Reject arguments before any config read or socket use.
         profile, rest = select_profile(argv)
         options = {}
-        while rest and rest[0] in {"--token-file", "--endpoint"}:
+        requested_account = None
+        allowed_options = {"--token-file", "--endpoint"}
+        if profile == PROFILE_FULL:
+            allowed_options.add("--account")
+        while rest and rest[0] in allowed_options:
             if len(rest) < 2 or rest[1].startswith("--"):
                 return EXIT_USAGE, USAGE_ERROR_JSON.encode("ascii")
-            options[rest[0][2:].replace("-", "_")] = rest[1]
+            if rest[0] == "--account":
+                if requested_account is not None or not valid_account(rest[1]):
+                    return EXIT_USAGE, USAGE_ERROR_JSON.encode("ascii")
+                requested_account = rest[1]
+            else:
+                options[rest[0][2:].replace("-", "_")] = rest[1]
             rest = rest[2:]
         try:
             if profile == PROFILE_FULL:
@@ -588,8 +601,20 @@ def run_main(argv):
             config = full_profile.load_config(home)
             config.update(options)
             SocketClient(socket_path, **transport_config(config))
-            ctx = Context(config["account"], (), **transport_config(config), home=home, socket_path=socket_path,
+            token_mode = load_token(config.get("token_file")) is not None
+            if requested_account is not None and not token_mode:
+                return EXIT_USAGE, USAGE_ERROR_JSON.encode("ascii")
+            ctx = Context(None if token_mode else config["account"], (),
+                          **transport_config(config), home=home, socket_path=socket_path,
                           audit_db=audit_db, profile=PROFILE_FULL)
+            ctx.token_mode = token_mode
+            ctx.requested_account = requested_account
+            if token_mode:
+                code, bound = full_profile.bind_v2_account(args, ctx)
+                if code != EXIT_OK:
+                    payload = (USAGE_ERROR_JSON.encode("ascii") if code == EXIT_USAGE
+                               else serialize(upstream_failure(bound)))
+                    return code, payload
             return full_profile.run_command(args, ctx)
         config = load_config(home)
         config.update(options)

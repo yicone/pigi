@@ -14,8 +14,10 @@ Two profiles share that chain. The profile is the leading command-line token
 (`billing` or `full`), which is visible in the approved command text. No
 environment variable and no caller-writable file selects it. Omitting the
 token keeps the historical Billing command line. Each profile has its own
-outside config and its own account; one profile cannot read the other's
-account, and `--account` is rejected on both.
+outside config. Without a v2 Token, each profile stays pinned to its
+configured account and `--account` is rejected on both. With a v2 Token the
+full profile enumerates the Token's granted accounts and may narrow with
+`--account` inside that set; see v2 Token account scope below.
 
 The **billing** profile is the ACM-980 reader: fixed search query `Cursor`,
 sender allowlist, and no `list`. The **full** profile
@@ -62,6 +64,15 @@ export PIGI_TOKEN
 pigi_oneshot.sh full accounts
 unset PIGI_TOKEN
 ```
+
+Keychain lookup for a Bot Token uses the Service name only (omit `-a`):
+
+```sh
+security find-generic-password -s "<SERVICE>" -w
+```
+
+Do not put a Token on the command line, in docs examples that run against
+real credentials, or in shell history.
 
 CLI `--token-file` wins over configured `token_file`, which wins over `PIGI_TOKEN`;
 a bad selected file never falls back to the environment. There is no `--token`
@@ -144,7 +155,7 @@ macOS).
 
 | Subcommand | Billing | Full |
 | --- | --- | --- |
-| `accounts` | `list_accounts {}` scoped to the billing account. | Same, scoped to the full-profile account. A response that names any other account is refused. |
+| `accounts` | `list_accounts {}` scoped to the billing account. | Without a v2 Token: scoped to the full-profile account; a response that names any other account is refused. With a v2 Token: returns every account granted to that Token. |
 | `list [--since-days N \| --history \| --cursor T] [--limit M]` | Rejected (exit 2). | Newest cached mail in the window. `N` defaults to 7 (1–30), `M` defaults to 10 (1–20 per page). No sender filter. `--history`/`--cursor` page backwards, see below. |
 | `search --query <text> [--since-days N \| --history \| --cursor T] [--limit M]` | Literal search for the fixed query `Cursor`. Items whose `fromEmail` is not on the sender allowlist are dropped and counted in `filteredOut`. | Requires `--query <text>`. The query is the caller's, not `Cursor`. No sender filter and no `filteredOut`. `--history`/`--cursor` page backwards, see below. |
 | `get <messageID>` | `get_message` for one ID (`^[A-Za-z0-9._@=+-]{1,256}$`). Sender allowlist applies to the returned message, not just search hits. | Same ID rule. Any sender in the configured account is returned. A message whose `account` is not that account is refused. |
@@ -156,13 +167,45 @@ is reachable only through that one subcommand — `full codes` is the sole
 caller that starts its `pigi_mcp.py` child with `--enable-codes`, and the
 remote wrapper and the SSH forced command never pass it, so a pinned remote
 adapter still rejects `get_verification_code` like any other unknown tool.
-Not implemented on either profile — now or by accident: `--account`,
-`--help`/`-h` (unsupported, exit 2; only `get`/`get-batch` read them as IDs),
-send/mark-read/draft or any mutation. The billing profile also rejects
-`list`, `codes` and a caller-chosen query, and has no path to verification
-codes at all. Unknown subcommands, unknown options, and an unknown profile
-exit 2 before config or socket use. The full profile's `list` is a code path,
-not a config switch.
+`--help`/`-h` remain unsupported (exit 2; only `get`/`get-batch` read them as
+IDs). Send/mark-read/draft or any mutation is not implemented. The billing
+profile also rejects `list`, `codes`, a caller-chosen query, and `--account`,
+and has no path to verification codes at all. Without a v2 Token the full
+profile also rejects `--account`. Unknown subcommands, unknown options, and
+an unknown profile exit 2. The full profile's `list` is a code path, not a
+config switch.
+
+### v2 Token account scope (full only)
+
+When `full` runs with a valid v2 Token (`PIGI_TOKEN`, `--token-file`, or
+config `token_file`), the leftover `oneshot-full.json` `account` is ignored.
+The wrapper first enumerates accounts granted to that Token (`accounts`
+without pinning the config mailbox). Then:
+
+- **One granted account:** mail commands auto-bind to that account. A
+  mismatched `--account` is refused (`permission_denied`, exit 5).
+- **Several granted accounts:** `full accounts` lists the granted set.
+  `list` (including `--history` / `--cursor`), `search`, `get`, `get-batch`
+  and `codes` require `--account <email>` after the profile and before the
+  subcommand. Missing `--account` exits 2 and does not mix mailboxes. An
+  `--account` outside the granted set is refused (`permission_denied`).
+- `--account` is accepted only in that pre-subcommand slot, for example
+  `pigi_oneshot.sh full --account reader@example.com list --history`.
+  On `get` / `get-batch`, later tokens are message IDs, so `--account` cannot
+  follow the subcommand.
+
+The App still re-checks the Token grant on every request. The wrapper also
+requires every returned row's `account` to match the bound mailbox
+(`own_record` / `own_items`). History cursors minted on this path carry the
+bound account; a cursor from mailbox A cannot be replayed against mailbox B
+(exit 2). Billing, non-Token full, trusted-entry, exit codes and the JSON
+contract stay unchanged.
+
+```sh
+<checkout>/tools/pigi-mcp/pigi_oneshot.sh full accounts
+<checkout>/tools/pigi-mcp/pigi_oneshot.sh full --account reader@example.com list
+<checkout>/tools/pigi-mcp/pigi_oneshot.sh full --account reader@example.com codes --limit 5
+```
 
 ### IDs that start with `-`
 
@@ -307,9 +350,11 @@ standard truncation rule applies — exit 8 with `"truncated":true`,
 `codes` key nor `nextOffset`. The result is incomplete, never a success:
 retry with a smaller `--limit`.
 
-`codes` takes no other options: `--history`, `--cursor`, `--since-days`,
-`--query`, `--account` and any unknown option exit 2 with zero upstream
-requests, and the billing profile has no `codes` subcommand at all.
+`codes` takes no other subcommand options: `--history`, `--cursor`,
+`--since-days`, `--query`, a trailing `--account` and any unknown option
+exit 2 with zero upstream requests, and the billing profile has no `codes`
+subcommand at all. On a multi-account v2 Token, pass `--account` before
+`codes`.
 
 ## Output
 
@@ -461,13 +506,16 @@ which covers its siblings (`pigi_mcp`, `transport`, `audit`, `pigi_oneshot_full`
 and nothing else.
 The process umask is 077.
 
-The MCP session spawns `pigi_mcp.py --account <configured account> --socket
-<default agent.sock> --audit-db <default audit>` as a child with the same
-minimal environment plus optional `PIGI_TOKEN`; transport options are forwarded
-without a plaintext Token argument. The child's stderr is captured and discarded so it can
-never leak into ours. The script validates its config and optional Token file; the adapter alone
-opens the selected socket or HTTPS endpoint. Neither opens `mail.db` or the Keychain. Writes are
-limited to what the adapter itself does (its `tool_calls` audit DB).
+The MCP session spawns `pigi_mcp.py` as a child with the same minimal
+environment plus optional `PIGI_TOKEN`. Without a v2 Token the child is
+pinned with `--account <configured account>`. With a v2 Token the first
+child is unpinned so the App can return the Token's granted accounts; later
+mail calls pin `--account` to the bound mailbox. Transport options are
+forwarded without a plaintext Token argument. The child's stderr is captured
+and discarded so it can never leak into ours. The script validates its config
+and optional Token file; the adapter alone opens the selected socket or HTTPS
+endpoint. Neither opens `mail.db` or the Keychain. Writes are limited to what
+the adapter itself does (its `tool_calls` audit DB).
 
 ## Audit
 

@@ -34,6 +34,8 @@ DOCS = REPO_ROOT / "docs" / "pigi-oneshot.md"
 ORIGINAL_PINNED_HOME = pigi_oneshot.PINNED_HOME
 ACCOUNT = "target@example.com"
 FULL_ACCOUNT = "full@example.net"
+MAIL_A = "alpha@example.com"
+MAIL_B = "beta@example.net"
 ALLOWED = "allowed@example.com"
 OTHER = "other@example.org"
 NOW = 1_800_000_000_000
@@ -370,6 +372,8 @@ class FakeAgent(threading.Thread):
                         request = json.loads(data)
                         self.requests.append(request)
                         response = agent_handler(self.table)(request)
+                        if type(request.get("version")) is int:
+                            response["version"] = request["version"]
                         connection.sendall(json.dumps(response).encode("utf-8") + b"\n")
                     except (BrokenPipeError, ConnectionResetError):
                         pass
@@ -388,6 +392,8 @@ class OneshotTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="po-", dir=pick_temp_root())
         self.addCleanup(self.temp.cleanup)
         os.chmod(self.temp.name, 0o700)
+        self._saved_token = os.environ.pop("PIGI_TOKEN", None)
+        self.addCleanup(self._restore_token)
         self.root = Path(self.temp.name)
         self.table = {}
         self.agent = FakeAgent(self.temp.name, self.table)
@@ -402,6 +408,12 @@ class OneshotTests(unittest.TestCase):
                         self.ctx.socket_path, self.ctx.audit_db,
                         interpreter=self.ctx.python)
         self.addCleanup(ISO.assert_quiet)
+
+    def _restore_token(self):
+        if self._saved_token is None:
+            os.environ.pop("PIGI_TOKEN", None)
+        else:
+            os.environ["PIGI_TOKEN"] = self._saved_token
 
     def stop_agent(self):
         self.agent.stop()
@@ -3556,6 +3568,165 @@ class OneshotTests(unittest.TestCase):
         transition = (REPO_ROOT / "docs" / "billing-ssh-transition.md").read_text()
         self.assertIn("billing profile", transition)
         self.assertIn("oneshot-full.json", transition)
+        self.assertIn("--account", doc)
+        skill = (REPO_ROOT / "skills" / "pigi-mail" / "SKILL.md").read_text()
+        self.assertIn('security find-generic-password -s "<SERVICE>" -w', skill)
+        self.assertNotIn('-a "$USER"', skill)
+
+    def v2_home(self, name, grants):
+        billing = {"account": ACCOUNT, "senders": [ALLOWED]}
+        home, listener = self.make_home(name, billing, agent=True)
+        self.write_profile_config(home, "oneshot-full.json",
+                                  {"account": FULL_ACCOUNT})
+        granted = list(grants)
+
+        def accounts(params):
+            rows = [{"account": email, "kind": "imap"} for email in granted]
+            wanted = params.get("account")
+            if wanted is not None:
+                rows = [row for row in rows if row["account"] == wanted]
+            offset, limit = params.get("offset", 0), params.get("limit", 50)
+            page = rows[offset:offset + limit]
+            result = {"accounts": page, "contentTrust": "untrusted",
+                      "capabilities": CAPS}
+            if offset + limit < len(rows):
+                result["nextOffset"] = offset + limit
+            return result
+
+        def scoped_items(params, rows):
+            account = params.get("account")
+            if account not in granted:
+                raise AgentError("permission_denied")
+            return [row for row in rows if row["account"] == account]
+
+        mail = {
+            MAIL_A: [make_message("a1", OTHER, account=MAIL_A, date=NOW),
+                     make_message("a0", OTHER, account=MAIL_A,
+                                  date=NOW - 86_400_000)],
+            MAIL_B: [make_message("b1", OTHER, account=MAIL_B, date=NOW - 1)],
+        }
+        codes = {
+            MAIL_A: [make_code_row("ca1", account=MAIL_A)],
+            MAIL_B: [make_code_row("cb1", account=MAIL_B)],
+        }
+        self.table["accounts"] = accounts
+        self.table["list"] = lambda params: search_result(
+            scoped_items(params, mail.get(params.get("account"), [])))
+        self.table["search"] = lambda params: search_result(
+            scoped_items(params, mail.get(params.get("account"), [])))
+        self.table["get"] = lambda params: get_result(
+            make_message(params["messageID"], OTHER, account=params["account"]),
+            "body-" + params["account"])
+        self.table["codes"] = lambda params: codes_result(
+            scoped_items(params, codes.get(params.get("account"), [])))
+        return home, listener
+
+    def invoke_v2(self, argv, home):
+        token = "pigi_v1_" + "A" * 11 + "." + "b" * 43
+        with patch.dict(os.environ, {"PIGI_TOKEN": token}):
+            return self.invoke_main(argv, home)
+
+    def test_v2_single_account_auto_binds_and_ignores_config_account(self):
+        home, listener = self.v2_home("v2s", [MAIL_A])
+        code, _, doc = self.invoke_v2(["full", "accounts"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["accounts"], [{"account": MAIL_A, "kind": "imap"}])
+        self.assertNotIn("account", listener.requests[0]["params"])
+        self.assertNotEqual(listener.requests[0]["params"].get("account"),
+                            FULL_ACCOUNT)
+        code, _, doc = self.invoke_v2(["full", "list"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["items"][0]["account"], MAIL_A)
+        self.assertEqual(listener.requests[-1]["params"]["account"], MAIL_A)
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_B, "list"], home)
+        self.assertEqual((code, doc["error"]), (5, "permission_denied"))
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_A, "get", "a1"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["message"]["account"], MAIL_A)
+
+    def test_v2_multi_account_requires_explicit_account(self):
+        home, listener = self.v2_home("v2m", [MAIL_A, MAIL_B])
+        code, _, doc = self.invoke_v2(["full", "accounts"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["account"] for row in doc["accounts"]],
+                         [MAIL_A, MAIL_B])
+        before = len(listener.requests)
+        for argv in (["full", "list"], ["full", "search", "--query", "ok"],
+                     ["full", "get", "a1"], ["full", "get-batch", "a1"],
+                     ["full", "codes"]):
+            with self.subTest(argv=argv):
+                code, _, doc = self.invoke_v2(argv, home)
+                self.assertEqual((code, doc), (2, USAGE_DOC))
+        mail_methods = [req["method"] for req in listener.requests[before:]
+                        if req["method"] != "accounts"]
+        self.assertEqual(mail_methods, [])
+
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_A, "list"], home)
+        self.assertEqual(code, 0)
+        self.assertTrue(all(item["account"] == MAIL_A for item in doc["items"]))
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_A, "search", "--query", "synthetic"],
+            home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["items"][0]["account"], MAIL_A)
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_B, "get", "b1"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["text"], "body-" + MAIL_B)
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_A, "get-batch", "a1", "a0"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["status"] for row in doc["results"]], ["ok", "ok"])
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_B, "codes"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["codes"][0]["account"], MAIL_B)
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", "other@example.org", "list"], home)
+        self.assertEqual((code, doc["error"]), (5, "permission_denied"))
+
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_A, "list", "--history", "--limit", "1"],
+            home)
+        self.assertEqual(code, 0)
+        cursor = doc["page"]["nextCursor"]
+        self.assertIsInstance(cursor, str)
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_A, "list", "--cursor", cursor,
+             "--limit", "1"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["items"][0]["account"], MAIL_A)
+        code, _, doc = self.invoke_v2(
+            ["full", "--account", MAIL_B, "list", "--cursor", cursor,
+             "--limit", "1"], home)
+        self.assertEqual((code, doc), (2, USAGE_DOC))
+
+    def test_non_v2_full_and_billing_still_reject_account_flag(self):
+        home, listener = self.v2_home("v2n", [MAIL_A, MAIL_B])
+        self.table["accounts"] = lambda params: {
+            "accounts": [{"account": params["account"], "kind": "imap"}],
+            "contentTrust": "untrusted", "capabilities": CAPS}
+        code, _, doc = self.invoke_main(["full", "accounts"], home)
+        self.assertEqual(code, 0)
+        self.assertEqual(listener.requests[-1]["params"]["account"], FULL_ACCOUNT)
+        before = len(listener.requests)
+        code, _, doc = self.invoke_main(
+            ["full", "--account", FULL_ACCOUNT, "accounts"], home)
+        self.assertEqual((code, doc), (2, USAGE_DOC))
+        code, _, doc = self.invoke_main(
+            ["billing", "--account", ACCOUNT, "accounts"], home)
+        self.assertEqual((code, doc), (2, USAGE_DOC))
+        self.assertEqual(len(listener.requests), before)
+
+    def test_v2_foreign_account_row_still_rejected(self):
+        home, _ = self.v2_home("v2f", [MAIL_A])
+        self.table["list"] = lambda params: search_result(
+            [make_message("x1", OTHER, account=MAIL_B)])
+        code, _, doc = self.invoke_v2(["full", "list"], home)
+        self.assertEqual((code, doc["error"]), (5, "invalid_response"))
 
 
 if __name__ == "__main__":

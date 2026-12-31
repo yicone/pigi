@@ -1,7 +1,10 @@
 """Full-read profile for pigi-oneshot. Python 3.10+, stdlib only.
 
 Selected only by the leading argv token `full` (see pigi_oneshot.select_profile).
-One configured account, no sender allowlist, no caller-supplied account.
+Without a v2 Token the configured oneshot-full.json account stays pinned and
+`--account` is rejected. With a v2 Token the granted set is enumerated from the
+server; a single grant auto-binds, and a multi-account Token requires
+`--account` inside that set. No sender allowlist.
 Not an entry point: pigi_oneshot.py imports this after its trusted-entry gate.
 """
 import argparse
@@ -36,6 +39,9 @@ CODES_OFFSET_MAX = 1_000_000
 CODES_FETCH = 100
 CODES_MAX_FETCHES = 5
 CODES_MAX_SENDERS = 64
+ENUM_LIMIT = 100
+ENUM_MAX_PAGES = 20
+ACCOUNT_FIELDS = {"account", "kind"}
 
 
 def config_path(home):
@@ -92,8 +98,10 @@ def cursor(value):
         doc = pigi_oneshot.json.loads(base64.b64decode(
             (value + "=" * (-len(value) % 4)).encode("ascii"),
             altchars=b"-_", validate=True))
+        keys = set(doc) if isinstance(doc, dict) else set()
+        legacy = {"v", "c", "q", "s", "o", "d", "i"}
         if (not isinstance(doc, dict)
-                or set(doc) != {"v", "c", "q", "s", "o", "d", "i"}
+                or keys not in (legacy, legacy | {"a"})
                 or type(doc["v"]) is not int or doc["v"] != 1
                 or not isinstance(doc["c"], str)
                 or not isinstance(doc["q"], str)
@@ -103,7 +111,8 @@ def cursor(value):
                 or type(doc["d"]) is not int
                 or not doc["s"] <= doc["d"] <= MAX_SAFE_MS
                 or not isinstance(doc["i"], str)
-                or not pigi_oneshot.MESSAGE_ID.fullmatch(doc["i"])):
+                or not pigi_oneshot.MESSAGE_ID.fullmatch(doc["i"])
+                or ("a" in doc and not pigi_oneshot.valid_account(doc["a"]))):
             raise ValueError
         return doc
     except (ValueError, TypeError, UnicodeEncodeError):
@@ -191,10 +200,11 @@ def paged_rows(items, ctx):
                for a, b in zip(items, items[1:]))
 
 
-def next_cursor(args, since, offset, item):
+def next_cursor(args, since, offset, item, account):
     doc = {"v": 1, "c": args.command,
            "q": "" if args.command == LIST_COMMAND else query_digest(args.query),
-           "s": since, "o": offset, "d": item["date"], "i": item["messageID"]}
+           "s": since, "o": offset, "d": item["date"], "i": item["messageID"],
+           "a": account}
     raw = pigi_oneshot.json.dumps(doc, ensure_ascii=True,
                                   separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -343,7 +353,95 @@ def command_codes(args, ctx):
     return pigi_oneshot.EXIT_OK, pigi_oneshot.envelope(CODES_COMMAND, body)
 
 
+def granted_account_ids(ctx):
+    return [item["account"] for item in (ctx.granted_accounts or ())]
+
+
+def account_row_valid(item):
+    return (isinstance(item, dict) and set(item) <= ACCOUNT_FIELDS
+            and pigi_oneshot.valid_account(item.get("account"))
+            and (item.get("kind") is None or isinstance(item.get("kind"), str)))
+
+
+def enumerate_granted_accounts(ctx):
+    """Unscoped v2 discovery: Token grants only, never oneshot-full.json."""
+    granted, seen, offset = [], set(), 0
+    for _ in range(ENUM_MAX_PAGES):
+        status, value = pigi_oneshot.single_call(
+            ctx, "list_accounts", {"limit": ENUM_LIMIT, "offset": offset})
+        if status == "error":
+            return pigi_oneshot.EXIT_UPSTREAM, value
+        rows, later = value.get("accounts"), value.get("nextOffset")
+        if (not isinstance(rows, list)
+                or any(not account_row_valid(item) for item in rows)):
+            return pigi_oneshot.EXIT_UPSTREAM, "invalid_response"
+        for item in rows:
+            email = item["account"]
+            if email in seen:
+                return pigi_oneshot.EXIT_UPSTREAM, "invalid_response"
+            seen.add(email)
+            granted.append({"account": email, "kind": item.get("kind")})
+        if later is None:
+            return pigi_oneshot.EXIT_OK, granted
+        if (type(later) is not int or not rows
+                or later != offset + len(rows) or later > 1_000_000):
+            return pigi_oneshot.EXIT_UPSTREAM, "invalid_response"
+        offset = later
+    return pigi_oneshot.EXIT_UPSTREAM, "page_limit_exceeded"
+
+
+def bind_v2_account(args, ctx):
+    """Enumerate Token grants, then bind one account or fail closed.
+
+    Returns (exit_code, error_code_or_None). On success ctx.account is set
+    except for an unscoped `accounts` listing of a multi-account Token.
+    """
+    previous = ctx.account
+    ctx.account = None
+    try:
+        code, granted = enumerate_granted_accounts(ctx)
+    finally:
+        ctx.account = previous
+    if code != pigi_oneshot.EXIT_OK:
+        return code, granted
+    ctx.granted_accounts = granted
+    emails = granted_account_ids(ctx)
+    requested = ctx.requested_account
+    if requested is not None:
+        if requested not in emails:
+            return pigi_oneshot.EXIT_UPSTREAM, "permission_denied"
+        ctx.account = requested
+        return pigi_oneshot.EXIT_OK, None
+    if args.command == "accounts":
+        if len(emails) == 1:
+            ctx.account = emails[0]
+        return pigi_oneshot.EXIT_OK, None
+    if len(emails) == 1:
+        ctx.account = emails[0]
+        return pigi_oneshot.EXIT_OK, None
+    if not emails:
+        return pigi_oneshot.EXIT_UPSTREAM, "permission_denied"
+    return pigi_oneshot.EXIT_USAGE, None
+
+
 def command_accounts(args, ctx):
+    if getattr(ctx, "token_mode", False):
+        accounts = list(ctx.granted_accounts or ())
+        requested = ctx.requested_account
+        if requested is not None:
+            accounts = [item for item in accounts if item["account"] == requested]
+            if not accounts:
+                return pigi_oneshot.EXIT_UPSTREAM, pigi_oneshot.upstream_failure(
+                    "permission_denied")
+        elif ctx.account is not None:
+            if not own_items(accounts, ctx):
+                return pigi_oneshot.EXIT_UPSTREAM, pigi_oneshot.upstream_failure(
+                    "invalid_response")
+        elif any(not account_row_valid(item) for item in accounts):
+            return pigi_oneshot.EXIT_UPSTREAM, pigi_oneshot.upstream_failure(
+                "invalid_response")
+        return pigi_oneshot.EXIT_OK, pigi_oneshot.envelope(
+            "accounts", {"accounts": accounts})
     status, value = pigi_oneshot.single_call(ctx, "list_accounts", {})
     if status == "error":
         return pigi_oneshot.EXIT_UPSTREAM, pigi_oneshot.upstream_failure(value)
@@ -399,7 +497,7 @@ def command_page(args, ctx):
         if more and cut and not anchor_safe(since, offset + start + n, cut[-1]):
             return pigi_oneshot.EXIT_UPSTREAM, \
                 pigi_oneshot.upstream_failure("invalid_response")
-        token = (next_cursor(args, since, offset + start + n, cut[-1])
+        token = (next_cursor(args, since, offset + start + n, cut[-1], ctx.account)
                  if more and cut else None)
         payload = pigi_oneshot.envelope(args.command, {
             "items": cut, "page": {"end": not more, "nextCursor": token}})
@@ -518,6 +616,8 @@ def emit_full(payload):
 def run_command(args, ctx):
     if getattr(ctx, "profile", None) != pigi_oneshot.PROFILE_FULL:
         return pigi_oneshot.EXIT_USAGE, pigi_oneshot.USAGE_ERROR_JSON.encode("ascii")
+    if args.command != "accounts" and not ctx.account:
+        return pigi_oneshot.EXIT_USAGE, pigi_oneshot.USAGE_ERROR_JSON.encode("ascii")
     parsed = getattr(args, "cursor", None)
     if parsed is not None:
         # A cursor is bound to the horizon minted by --history: it stays
@@ -525,6 +625,12 @@ def run_command(args, ctx):
         horizon = ctx.now_ms() - HISTORY_MAX_DAYS * 86_400_000
         if not (horizon - CURSOR_TTL_MS <= parsed["s"]
                 <= horizon + CLOCK_SKEW_MS):
+            return pigi_oneshot.EXIT_USAGE, pigi_oneshot.USAGE_ERROR_JSON.encode("ascii")
+        bound = parsed.get("a")
+        if getattr(ctx, "token_mode", False):
+            if bound != ctx.account:
+                return pigi_oneshot.EXIT_USAGE, pigi_oneshot.USAGE_ERROR_JSON.encode("ascii")
+        elif bound is not None and bound != ctx.account:
             return pigi_oneshot.EXIT_USAGE, pigi_oneshot.USAGE_ERROR_JSON.encode("ascii")
     try:
         if args.command == "accounts":

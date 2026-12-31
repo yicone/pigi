@@ -74,6 +74,26 @@ cat > "$WORKDIR/mock/lipo-ok" <<'EOF'
 echo 'x86_64 arm64'
 exit 0
 EOF
+cat > "$WORKDIR/mock/lipo-ok-reversed" <<'EOF'
+#!/bin/bash
+echo 'arm64 x86_64'
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-error-plus-arches" <<'EOF'
+#!/bin/bash
+printf '%s\n' 'ERROR arm64 x86_64'
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-bogus-plus-arches" <<'EOF'
+#!/bin/bash
+printf '%s\n' 'arm64 x86_64 bogus'
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-multiline-diagnostic" <<'EOF'
+#!/bin/bash
+printf '%s\n' 'arm64 x86_64' 'not valid'
+exit 0
+EOF
 chmod +x "$WORKDIR/mock/"*
 
 expect_fail "lipo tool failure" env PIGI_LIPO="$WORKDIR/mock/lipo-fail" bash "$VERIFY" "$WORKDIR/universal"
@@ -82,6 +102,10 @@ expect_fail "invalid lipo output" env PIGI_LIPO="$WORKDIR/mock/lipo-garbage" bas
 expect_fail "mock missing x86_64" env PIGI_LIPO="$WORKDIR/mock/lipo-arm64" bash "$VERIFY" "$WORKDIR/universal"
 expect_fail "mock missing arm64" env PIGI_LIPO="$WORKDIR/mock/lipo-x86_64" bash "$VERIFY" "$WORKDIR/universal"
 expect_ok "mock dual-arch output" env PIGI_LIPO="$WORKDIR/mock/lipo-ok" bash "$VERIFY" "$WORKDIR/universal"
+expect_ok "mock reversed dual-arch output" env PIGI_LIPO="$WORKDIR/mock/lipo-ok-reversed" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "ERROR mixed with both arches" env PIGI_LIPO="$WORKDIR/mock/lipo-error-plus-arches" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "bogus mixed with both arches" env PIGI_LIPO="$WORKDIR/mock/lipo-bogus-plus-arches" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "multiline diagnostic after both arches" env PIGI_LIPO="$WORKDIR/mock/lipo-multiline-diagnostic" bash "$VERIFY" "$WORKDIR/universal"
 expect_fail "missing lipo binary" env PIGI_LIPO="$WORKDIR/mock/no-such-lipo" bash "$VERIFY" "$WORKDIR/universal"
 
 echo "verify-universal-arches regression passed"

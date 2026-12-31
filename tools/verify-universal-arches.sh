@@ -2,6 +2,7 @@
 # Fail-closed check that a Mach-O binary contains both arm64 and x86_64.
 # Uses `lipo -archs` because some toolchains reject
 # `lipo <file> -verify_arch arm64 x86_64` even when both slices are present.
+# Accept only a single line whose entire payload is those two arch names.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -35,25 +36,23 @@ if [ "$STATUS" -ne 0 ]; then
   fail "lipo -archs exited $STATUS for $BIN"
 fi
 
-ARCHS_NORM="$(printf '%s' "$ARCHS_RAW" | tr '\n\t' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g')"
-[ -n "$ARCHS_NORM" ] || fail "lipo -archs produced empty output for $BIN"
+[ -n "$ARCHS_RAW" ] || fail "lipo -archs produced empty output for $BIN"
 
-have_arm64=0
-have_x86_64=0
-# Split on spaces only; disable globbing so unexpected tokens stay intact.
-set -f
-# shellcheck disable=SC2086
-set -- $ARCHS_NORM
-set +f
-for token in "$@"; do
-  case "$token" in
-    *[!A-Za-z0-9_]*)
-      fail "lipo -archs produced invalid output: $ARCHS_RAW"
-      ;;
-  esac
-  [ "$token" = arm64 ] && have_arm64=1
-  [ "$token" = x86_64 ] && have_x86_64=1
-done
+# Command substitution strips trailing newlines only. Any remaining newline
+# means extra diagnostic text and must fail closed.
+case "$ARCHS_RAW" in
+  *$'\n'*)
+    fail "lipo -archs produced invalid output: $ARCHS_RAW"
+    ;;
+esac
 
-[ "$have_arm64" -eq 1 ] || fail "missing arm64 (lipo -archs: $ARCHS_NORM)"
-[ "$have_x86_64" -eq 1 ] || fail "missing x86_64 (lipo -archs: $ARCHS_NORM)"
+# Complete output grammar: exactly the two required arch names, either order,
+# separated by a single space. Unknown words such as ERROR or bogus fail even
+# when both required names are also present.
+case "$ARCHS_RAW" in
+  "arm64 x86_64"|"x86_64 arm64")
+    ;;
+  *)
+    fail "lipo -archs produced invalid output: $ARCHS_RAW"
+    ;;
+esac

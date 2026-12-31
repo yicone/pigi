@@ -16,4 +16,4 @@ python3 "$ROOT/tools/proton-spike/audit-dependencies.py" "$OUT"
 lipo -create "$OUT/helper-arm64" "$OUT/helper-amd64" -output "$OUT/pigi-proton-helper"
 codesign --force --sign - --options runtime "$OUT/pigi-proton-helper"
 codesign --verify --strict "$OUT/pigi-proton-helper"
-lipo "$OUT/pigi-proton-helper" -verify_arch arm64 x86_64
+bash "$ROOT/tools/verify-universal-arches.sh" "$OUT/pigi-proton-helper"

@@ -1,0 +1,87 @@
+#!/bin/bash
+# Regression for fail-closed universal arch checks used by the Proton helper build.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/Tests/isolate-support.sh"
+isolate_support_begin "$0" "$@"
+
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/pigi-arch-check.XXXXXX")"
+trap 'rm -rf "$WORKDIR"' EXIT
+VERIFY="$ROOT/tools/verify-universal-arches.sh"
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+expect_ok() {
+  local label="$1"
+  shift
+  if ! "$@"; then
+    fail "$label should have succeeded"
+  fi
+}
+
+expect_fail() {
+  local label="$1"
+  shift
+  local status=0
+  "$@" >/dev/null 2>"$WORKDIR/stderr" || status=$?
+  if [ "$status" -eq 0 ]; then
+    fail "$label should have failed closed"
+  fi
+}
+
+printf 'int main(void){return 0;}\n' > "$WORKDIR/t.c"
+clang -arch arm64 -o "$WORKDIR/arm64" "$WORKDIR/t.c"
+clang -arch x86_64 -o "$WORKDIR/x86_64" "$WORKDIR/t.c"
+lipo -create "$WORKDIR/arm64" "$WORKDIR/x86_64" -output "$WORKDIR/universal"
+printf 'not-a-mach-o\n' > "$WORKDIR/invalid"
+
+expect_ok "universal binary" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "arm64-only binary" bash "$VERIFY" "$WORKDIR/arm64"
+expect_fail "x86_64-only binary" bash "$VERIFY" "$WORKDIR/x86_64"
+expect_fail "missing file" bash "$VERIFY" "$WORKDIR/missing"
+expect_fail "invalid mach-o" bash "$VERIFY" "$WORKDIR/invalid"
+
+mkdir -p "$WORKDIR/mock"
+cat > "$WORKDIR/mock/lipo-fail" <<'EOF'
+#!/bin/bash
+echo "mock lipo failed" >&2
+exit 7
+EOF
+cat > "$WORKDIR/mock/lipo-empty" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-garbage" <<'EOF'
+#!/bin/bash
+echo 'not a mach-o file'
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-arm64" <<'EOF'
+#!/bin/bash
+echo 'arm64'
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-x86_64" <<'EOF'
+#!/bin/bash
+echo 'x86_64'
+exit 0
+EOF
+cat > "$WORKDIR/mock/lipo-ok" <<'EOF'
+#!/bin/bash
+echo 'x86_64 arm64'
+exit 0
+EOF
+chmod +x "$WORKDIR/mock/"*
+
+expect_fail "lipo tool failure" env PIGI_LIPO="$WORKDIR/mock/lipo-fail" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "empty lipo output" env PIGI_LIPO="$WORKDIR/mock/lipo-empty" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "invalid lipo output" env PIGI_LIPO="$WORKDIR/mock/lipo-garbage" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "mock missing x86_64" env PIGI_LIPO="$WORKDIR/mock/lipo-arm64" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "mock missing arm64" env PIGI_LIPO="$WORKDIR/mock/lipo-x86_64" bash "$VERIFY" "$WORKDIR/universal"
+expect_ok "mock dual-arch output" env PIGI_LIPO="$WORKDIR/mock/lipo-ok" bash "$VERIFY" "$WORKDIR/universal"
+expect_fail "missing lipo binary" env PIGI_LIPO="$WORKDIR/mock/no-such-lipo" bash "$VERIFY" "$WORKDIR/universal"
+
+echo "verify-universal-arches regression passed"
